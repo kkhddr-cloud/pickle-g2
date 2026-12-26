@@ -4,6 +4,9 @@
  */
 
 import type {Rpc} from "@mentra/miniapp/ui"
+import type {CowDb, CowRecord} from "./cowdb"
+
+export type {CowDb, CowRecord}
 
 export interface ChecklistItem {
   id: string
@@ -52,6 +55,28 @@ export interface Settings {
   dictateEnabled: boolean
   /** Which utterances become notes: wake word only / cow number·farm keyword / everything. */
   dictateFilter: DictateFilter
+  /** v1.1.0: with a cow DB loaded, a bare 4-digit number not on the checklist opens its history. */
+  cowBareLookup: boolean
+}
+
+/** v1.1.0 — loaded cow history DB summary (the DB itself lives in session.storage). */
+export interface CowDbInfo {
+  count: number
+  updatedAt: string
+}
+
+/** v1.1.0 — the cow history view currently pinned on the glasses. */
+export interface HistoryView {
+  /** 4-digit number that was looked up. */
+  n: string
+  farm: string | null
+  matches: CowRecord[]
+  total: number
+  /** Preformatted glasses lines (built at lookup time). */
+  lines: string[]
+  at: number
+  /** True when a lookup was asked for but no DB is loaded. */
+  noDb?: boolean
 }
 
 /**
@@ -103,6 +128,12 @@ export interface AppState {
   displayDebug?: string
   /** Structured detail behind displayDebug (capabilities + last render result). */
   displayDiag?: DisplayDiagnostics
+  /** v1.1.0 — loaded cow history DB summary (null when none). */
+  cowDb?: CowDbInfo | null
+  /** v1.1.0 — last cow DB load error (cleared on success). */
+  cowDbError?: string
+  /** v1.1.0 — cow history overlay shown on the glasses (null = normal board). */
+  history?: HistoryView | null
 }
 
 export interface Channels {
@@ -132,6 +163,16 @@ export interface Channels {
   copyNotes: Rpc<Record<string, never>, NotesActionResult>
   /** Open the OS share sheet with every dictated line (session.system.share). */
   shareNotes: Rpc<{title?: string}, NotesActionResult>
+
+  // v1.1.0 — 개체 이력 DB·조회
+  /** Load a cow history DB from JSON text (file/paste) → saved in session.storage only. */
+  loadCowDb: Rpc<{text: string}, AppState>
+  /** Remove the loaded cow history DB from session.storage. */
+  clearCowDb: Rpc<Record<string, never>, AppState>
+  /** Look up a 4-digit cow number (optionally with farm) and show its history on the glasses. */
+  lookupCow: Rpc<{query: string}, AppState>
+  /** Close the history overlay and return to the checklist/dictation board. */
+  closeHistory: Rpc<Record<string, never>, AppState>
 }
 
 declare global {

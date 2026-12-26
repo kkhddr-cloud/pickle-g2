@@ -434,3 +434,102 @@ export function filterDictation(spoken: string, filter: DictateFilter): string |
   if (filter === "trigger") return stripWakeWord(text)
   return hasDictationSignal(text) ? text : null
 }
+
+// ---------------------------------------------------------------------------
+// v1.1.0 — 개체 이력 음성 조회 / 이력 화면 닫기
+// ---------------------------------------------------------------------------
+
+/**
+ * "조회 3745" · "3745 조회" · "이력 3745" · "3745 이력" · "3745번" · "소 3745" ·
+ * "농장명 4496" · (단독) "3745" — 개체 이력 조회 요청.
+ *
+ *  - explicit: 조회/이력/검색/번/소 또는 농장명 같은 명시적 신호가 있음.
+ *  - explicit=false: 4자리 숫자만 말한 경우(앱이 체크리스트에 없을 때만 조회).
+ */
+export interface CowLookup {
+  number: string
+  farm: string | null
+  explicit: boolean
+}
+
+const LOOKUP_WORDS = ["조회", "이력", "검색", "찾아"]
+
+export function parseCowLookup(raw: string, farmNames?: string[]): CowLookup | null {
+  const {compact, spaced} = compactOf(raw)
+  if (!compact) return null
+  const numbers = extractNumbers(spaced)
+  if (numbers.length === 0) return null
+
+  // 농장명이 함께 들리면 그 농장으로 좁힌다 ("농장명 4496").
+  let farm: string | null = null
+  for (const f of farmNames || []) {
+    const fc = (f || "").replace(/\s+/g, "").toLowerCase()
+    if (fc && compact.indexOf(fc) !== -1) {
+      farm = f
+      break
+    }
+  }
+
+  const number = numbers[numbers.length - 1] as string
+  let explicit = false
+  for (const w of LOOKUP_WORDS) {
+    if (compact.indexOf(w) !== -1) {
+      explicit = true
+      break
+    }
+  }
+  if (!explicit && compact.indexOf(number + "번") !== -1) explicit = true
+  if (!explicit) {
+    // "소 3745" / "소번호 3745" / "소3745"
+    const toks = spaced.split(/\s+/)
+    for (let i = 0; i < toks.length - 1; i++) {
+      if ((toks[i] === "소" || toks[i] === "소번호") && /^\d{3,4}$/.test(toks[i + 1] as string)) {
+        explicit = true
+        break
+      }
+    }
+    if (!explicit && (compact.indexOf("소번호" + number) !== -1 || compact.indexOf("소" + number) !== -1)) explicit = true
+  }
+  if (!explicit && farm) explicit = true
+
+  const bare = compact === number
+  if (!explicit && !bare) return null
+  return {number, farm, explicit}
+}
+
+/** 이력 보기 화면을 닫는 말 ("닫아" · "목록" · "체크리스트" · "복귀"). */
+const HISTORY_CLOSE_PHRASES = [
+  "닫아",
+  "닫기",
+  "닫어",
+  "닫아줘",
+  "닫아요",
+  "목록",
+  "목록으로",
+  "목록복귀",
+  "체크리스트",
+  "체크리스트로",
+  "복귀",
+  "복귀해",
+  "복귀해줘",
+  "뒤로",
+  "뒤로가",
+  "뒤로가기",
+  "나가",
+  "나가기",
+  "그만",
+  "화면닫아",
+]
+
+export function isHistoryClose(raw: string): boolean {
+  const {compact} = compactOf(raw)
+  if (!compact) return false
+  if (HISTORY_CLOSE_PHRASES.indexOf(compact) !== -1) return true
+  if (compact.length <= 8) {
+    if (compact.indexOf("닫") === 0) return true
+    if (compact.indexOf("복귀") === 0) return true
+    if (compact.indexOf("목록") === 0 && compact.length <= 6) return true
+  }
+  if (compact.indexOf("체크리스트") !== -1 && compact.length <= 12) return true
+  return false
+}

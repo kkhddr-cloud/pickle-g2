@@ -12,13 +12,19 @@
  *
  * v1.0.6: end-of-visit voice controls — "피클로 보내" (copyToClipboard +
  * share) and "새로 시작" / "화면 비워" (wipe checklist + notes, 2s banner).
+ *
+ * v1.1.0: cow history lookup from the glasses mic (조회/이력/번/소/농장명 +
+ * bare 4-digit) shown as a history overlay (single / multi match / no match /
+ * no DB), closed by single tap or 닫아·목록·체크리스트·복귀. The cow DB is
+ * loaded from the phone UI and stored in session.storage only.
  */
 
 import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
 import type {AppState, Channels, DisplayDiagnostics} from "../src/shared/channels"
 import {startMiniapp} from "../src/background/app"
-import {filterDictation, normalizeDictation} from "../src/shared/voice"
+import {parseCowDb, searchCows, todayISO} from "../src/shared/cowdb"
+import {filterDictation, isHistoryClose, normalizeDictation, parseCowLookup} from "../src/shared/voice"
 
 type Frame = Array<{id?: string; type?: string; text?: string; box?: unknown; style?: Record<string, unknown>}>
 type Fake = ReturnType<typeof fakeSession<Channels>>
@@ -46,6 +52,16 @@ function board(fake: Fake) {
   assert.equal(el.style?.breakMode, "word")
   assert.equal(el.style?.maxLines, 7, "header + 6 body lines = 7 maxLines")
   return {el, lines: el.text.split("\n")}
+}
+
+/** The single board element of the last frame, with its own maxLines (history overlay uses 2–7). */
+function frameText(fake: Fake) {
+  const frame = lastFrame(fake)
+  assert.equal(frame.length, 1, "single board element")
+  const el = frame[0] as {id?: string; type?: string; text: string; style?: Record<string, unknown>}
+  assert.equal(el.type, "text")
+  assert.equal(el.id, "board")
+  return {lines: el.text.split("\n"), maxLines: el.style?.maxLines, text: el.text}
 }
 
 async function hear(fake: Fake, text: string, isFinal = true) {
@@ -998,12 +1014,291 @@ async function main() {
   st = await stateOf(fake)
   assert.equal(st.settings.dictateEnabled, true, "dictation back on for the next run")
 
+  // 14) v1.1.0 — 개체 이력 음성 조회 & 안경 디스플레이 (cowDb는 session.storage에만 저장)
+  const d0 = new Date()
+  d0.setHours(12, 0, 0, 0)
+  const isoDaysAgo = (n: number): string => {
+    const d = new Date(d0.getTime())
+    d.setDate(d.getDate() - n)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+  }
+  const mmdd = (iso: string): string => `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}`
+  const today = todayISO()
+  assert.equal(today, isoDaysAgo(0), "todayISO matches the local date")
+
+  const dbDoc = {
+    updatedAt: "2026-12-26T19:15:00+09:00",
+    cows: [
+      {id: "test_a_3157", f: "가람목장", n: "3157", full: "1101 3157 1", ai: isoDaysAgo(0), r: 11, p: "수정완료", k: "9001", m: "A동"},
+      {id: "test_b_3157", f: "나래목장", n: "3157", full: "2202 3157 2", ai: isoDaysAgo(30), r: 1, p: "재확인", k: "9002", m: "B동"},
+      {id: "test_c_4496", f: "다솜목장", n: "4496", full: "3303 4496 3", ai: isoDaysAgo(0), r: 2, p: "수정완료", k: "9003", m: "메모 ab"},
+      {id: "test_d_1234", f: "라온목장", n: "1234", full: "4404 1234 4", ai: isoDaysAgo(10), r: 2, p: "임신", k: "9004", m: ""},
+      {id: "test_e_1234", f: "마루목장", n: "1234", full: "5505 1234 5", ai: isoDaysAgo(400), r: 5, p: "임신", k: "9005", m: "C동"},
+      {id: "test_f_1234", f: "바다목장", n: "1234", full: "6606 1234 6", ai: "", r: 0, p: "수정대기", k: "", m: "D동"},
+    ],
+  }
+
+  // 초기: DB 없음 · 단독 4자리 조회 기본 켜짐
+  assert.equal(st.cowDb ?? null, null, "no cow DB loaded initially")
+  assert.equal(st.settings.cowBareLookup, true, "v1.1.0: bare-number history lookup defaults on")
+
+  // DB 없이 조회 → "이력 DB 없음 · 폰에서 파일 불러오기"
+  await hear(fake, "조회 3157")
+  st = await stateOf(fake)
+  assert.ok(st.history, "lookup without a DB still opens the history overlay")
+  assert.equal(st.history?.noDb, true)
+  let ft = frameText(fake)
+  assert.deepEqual(ft.lines, ["🐂 3157 · 이력 DB 없음", "폰에서 파일 불러오기"], "no-DB message on the glasses")
+  assert.equal(ft.maxLines, 2)
+  assert.match(st.lastVoice || "", /이력 DB 없음/, "lastVoice reports the missing DB")
+  assert.equal(st.notes.length, 0, "a lookup never adds a dictated note")
+  assert.equal(st.items.length, 0, "a lookup leaves the checklist alone")
+
+  // "닫아" → 보드로 복귀 (보드는 비어 있어 clear frame)
+  await hear(fake, "닫아")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, '"닫아" closes the history view')
+  assert.deepEqual(lastFrame(fake), [], "back to the empty board")
+
+  // 잘못된 DB → 오류만 남기고 DB 없음 유지
+  let stErr = (await fake.request("loadCowDb", {text: "{요"})) as AppState
+  assert.equal(stErr.cowDbError, "JSON 형식이 아닙니다", "invalid JSON rejected")
+  assert.equal(stErr.cowDb ?? null, null)
+  stErr = (await fake.request("loadCowDb", {text: '{"cows":[]}'})) as AppState
+  assert.equal(stErr.cowDbError, "불러올 개체가 없습니다", "empty cow list rejected")
+
+  // DB 불러오기 → state 요약 + session.storage에만 저장
+  st = (await fake.request("loadCowDb", {text: JSON.stringify(dbDoc)})) as AppState
+  assert.equal(st.cowDb?.count, 6, "cow DB count")
+  assert.equal(st.cowDb?.updatedAt, "2026-12-26T19:15:00+09:00", "cow DB updatedAt surfaced to the UI")
+  assert.equal(st.cowDbError, undefined, "load error cleared on success")
+  assert.ok(
+    String(fake.storage.get("pickleG2.cowDb.v1") || "").indexOf("test_a_3157") !== -1,
+    "cow DB lives in session.storage only",
+  )
+
+  // 체크리스트에 있는 번호의 단독 발화는 이력 조회가 아니다 (기존 받아쓰기 흐름 유지)
+  st = (await fake.request("setText", {text: "3157 수정\n0612 수정\n0455 감정", title: "가람목장"})) as AppState
+  assert.equal(st.items.length, 3)
+  await hear(fake, "3157")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, "bare number on the checklist is not a lookup")
+  assert.equal(st.notes.length, 0, "trigger filter still blocks a bare number")
+
+  // "조회 3157" → 같은 번호 2건 = 다중 매칭(각 2줄 요약)
+  await hear(fake, "조회 3157")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 2, "2 cows share the number 3157")
+  assert.equal(st.history?.matches.length, 2)
+  ft = frameText(fake)
+  assert.deepEqual(
+    ft.lines,
+    [
+      "🐂 3157 · 2건 · 탭=복귀",
+      `가람목장 3157 · ${mmdd(isoDaysAgo(0))}(0일) 11차`,
+      "KPN 9001 · 수정완료 · A동",
+      `나래목장 3157 · ${mmdd(isoDaysAgo(30))}(30일) 1차`,
+      "KPN 9002 · 재확인 · B동",
+    ],
+    "multi-match: 2 lines per cow on one screen",
+  )
+  assert.equal(ft.maxLines, 5)
+  assert.match(st.lastVoice || "", /2건/)
+  assert.equal(st.notes.length, 0)
+  assert.equal(st.items[0]?.done, false, "lookup does not touch the checklist")
+
+  // "체크리스트" → 받아쓰기 OFF가 아니라 이력 닫기 + 보드 복귀
+  await hear(fake, "체크리스트")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, '"체크리스트" closes the history view')
+  assert.equal(st.settings.dictateEnabled, true, '"체크리스트" in the history view does not turn dictation off')
+  assert.equal(board(fake).lines[0], "✓ 0/3 · ✎ 0 · 🎙대기", "checklist board back on the glasses")
+
+  // "이력 3157" + 안경 한 번 탭 → 닫기 (항목 체크 금지)
+  await hear(fake, "이력 3157")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 2, '"이력 3157" → lookup')
+  fake.emit(fake.session.input.onTouch, {kind: "single_tap"})
+  await fake.settled(20)
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, "single tap closes the history view")
+  assert.equal(st.items[0]?.done, false, "single tap while viewing history does not check an item")
+  assert.equal(board(fake).lines[0], "✓ 0/3 · ✎ 0 · 🎙대기")
+
+  // 1건 매칭 — "다솜목장 4496"(농장명) → 상세 4줄 + 탭 안내
+  await hear(fake, "다솜목장 4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, "farm name narrows the lookup")
+  assert.equal(st.history?.farm, "다솜목장")
+  ft = frameText(fake)
+  assert.deepEqual(
+    ft.lines,
+    [
+      "🐂 4496 · 다솜목장 (3303-4496-3)",
+      `수정: ${isoDaysAgo(0)} (0일) · 2차`,
+      "KPN: 9003 · 감정: 수정완료",
+      "특이: 메모 ab",
+      "(탭 = 목록 복귀)",
+    ],
+    "single match detail on the glasses",
+  )
+  assert.equal(ft.maxLines, 5)
+  await hear(fake, "복귀")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, '"복귀" closes the history view')
+
+  // "4496번" · "소 4496" · "4496 조회" 도 같은 조회
+  await hear(fake, "4496번")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, '"4496번" → lookup')
+  await hear(fake, "목록")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, '"목록" closes the history view')
+  await hear(fake, "소 4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, '"소 4496" → lookup')
+  await hear(fake, "닫아")
+  await hear(fake, "4496 조회")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, '"4496 조회" → lookup')
+  await hear(fake, "닫아")
+
+  // 미매칭 → "등록된 개체 없음"
+  await hear(fake, "3745 조회")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 0)
+  ft = frameText(fake)
+  assert.deepEqual(ft.lines, ["🐂 3745 · 등록된 개체 없음", "(탭 = 목록 복귀)"], "no-match message")
+  assert.match(st.lastVoice || "", /등록된 개체 없음/)
+  await hear(fake, "닫아")
+
+  // 이력 화면에서 다른 명령(3157 완료) → 화면을 닫고 보드에서 그대로 처리
+  await hear(fake, "이력 4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1)
+  await hear(fake, "3157 완료")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, "other commands close the overlay and run on the board")
+  assert.equal(st.items[0]?.done, true, "3157 완료 checks the checklist item after closing")
+  assert.equal(st.notes.length, 1)
+  assert.equal(st.notes[0]?.text, "3157 완료")
+
+  // DB가 있고 체크리스트에 없는 번호면 단독 4자리도 조회 (메모로 쌓이지 않음)
+  await hear(fake, "4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, "bare 4-digit not on the checklist → lookup")
+  assert.equal(st.notes.length, 1, "bare lookup is not stored as a note")
+  await hear(fake, "닫아")
+
+  // 농장명 + 번호 → 그 농장으로 좁힘 (나래목장 3157 = 1건)
+  await hear(fake, "나래목장 3157")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1)
+  assert.equal(st.history?.matches[0]?.f, "나래목장")
+  assert.equal(frameText(fake).lines[0], "🐂 3157 · 나래목장 (2202-3157-2)")
+  await hear(fake, "닫아")
+
+  // 3건 매칭 — 헤더 + 각 2줄 = 7줄
+  await hear(fake, "1234")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 3, "3 cows share the number 1234")
+  ft = frameText(fake)
+  assert.deepEqual(
+    ft.lines,
+    [
+      "🐂 1234 · 3건 · 탭=복귀",
+      `라온목장 1234 · ${mmdd(isoDaysAgo(10))}(10일) 2차`,
+      "KPN 9004 · 임신",
+      `마루목장 1234 · ${mmdd(isoDaysAgo(400))}(400일) 5차`,
+      "KPN 9005 · 임신 · C동",
+      "바다목장 1234 · -",
+      "KPN - · 수정대기 · D동",
+    ],
+    "3 matches: header + 2 lines each = 7 lines",
+  )
+  assert.equal(ft.maxLines, 7)
+  await hear(fake, "닫아")
+
+  // 단독 발화 조회 끄기 설정 — 명시적 조회(조회 4496)는 계속 동작
+  st = (await fake.request("setSettings", {settings: {...st.settings, cowBareLookup: false}})) as AppState
+  assert.equal(st.settings.cowBareLookup, false)
+  await hear(fake, "4496")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, "bare lookup off → bare number is not a lookup")
+  assert.equal(st.notes.length, 1, "trigger filter ignores the bare number either way")
+  await hear(fake, "조회 4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, "explicit lookup still works with bare lookup off")
+  await hear(fake, "닫아")
+  st = (await fake.request("setSettings", {settings: {...st.settings, cowBareLookup: true}})) as AppState
+
+  // UI RPC — 폰 검색창(lookupCow) · 이력 닫기(closeHistory)
+  st = (await fake.request("lookupCow", {query: "다솜목장 4496"})) as AppState
+  assert.equal(st.history?.total, 1)
+  assert.equal(st.history?.farm, "다솜목장")
+  st = (await fake.request("closeHistory", {})) as AppState
+  assert.equal(st.history ?? null, null, "closeHistory RPC closes the overlay")
+  st = (await fake.request("lookupCow", {query: "아무거나"})) as AppState
+  assert.equal(st.cowDbError, "4자리 개체번호를 입력하세요")
+
+  // DB 비우기 → storage에서 삭제, 이후 조회는 no-DB 메시지
+  st = (await fake.request("clearCowDb", {})) as AppState
+  assert.equal(st.cowDb ?? null, null, "clearCowDb removes the DB")
+  assert.equal(fake.storage.has("pickleG2.cowDb.v1"), false, "cow DB key removed from storage")
+  await hear(fake, "조회 3157")
+  st = await stateOf(fake)
+  assert.equal(st.history?.noDb, true)
+  assert.deepEqual(frameText(fake).lines, ["🐂 3157 · 이력 DB 없음", "폰에서 파일 불러오기"])
+  await hear(fake, "닫아")
+  await hear(fake, "4496")
+  st = await stateOf(fake)
+  assert.equal(st.history ?? null, null, "bare number with no DB is not a lookup")
+
+  // 단위 확인 — parseCowDb · searchCows · parseCowLookup · isHistoryClose
+  assert.equal(parseCowDb("").ok, false)
+  assert.equal(parseCowDb("[]").ok, false, "empty list rejected")
+  const pd = parseCowDb(JSON.stringify(dbDoc))
+  assert.equal(pd.ok, true)
+  if (pd.ok) {
+    assert.equal(pd.db.cows.length, 6)
+    assert.equal(searchCows(pd.db, "3157").total, 2)
+    assert.equal(searchCows(pd.db, "3157", "나래목장").total, 1)
+    assert.equal(searchCows(pd.db, "3157", "없는농장").total, 0)
+    assert.equal(searchCows(pd.db, "9999").total, 0)
+  }
+  assert.deepEqual(parseCowLookup("조회 3745"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("3745 조회"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("이력 3745"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("3745 이력"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("3745번"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("소 3745"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("삼칠사오 조회"), {number: "3745", farm: null, explicit: true})
+  assert.deepEqual(parseCowLookup("다솜목장 4496", ["다솜목장", "가람목장"]), {number: "4496", farm: "다솜목장", explicit: true})
+  assert.deepEqual(parseCowLookup("3745"), {number: "3745", farm: null, explicit: false})
+  assert.equal(parseCowLookup("3745 완료"), null, "a check command is not a lookup")
+  assert.equal(parseCowLookup("기록 3745 1624"), null, "dictation with a wake word is not a lookup")
+  assert.equal(parseCowLookup("3745 1624"), null, "two numbers in a dictation line are not a lookup")
+  assert.equal(isHistoryClose("닫아"), true)
+  assert.equal(isHistoryClose("목록"), true)
+  assert.equal(isHistoryClose("체크리스트"), true)
+  assert.equal(isHistoryClose("복귀"), true)
+  assert.equal(isHistoryClose("3745"), false, "a number does not close the history view")
+
+  // 개체 DB는 session.storage에만 저장 — 앱을 다시 시작하면 storage에서 다시 읽는다.
+  const fake2 = fakeSession<Channels>({storage: {["pickleG2.cowDb.v1"]: JSON.stringify(dbDoc)}})
+  fake2.connect(true, "Even Realities G2")
+  await startMiniapp(fake2.session)
+  await fake2.settled(20)
+  const st2 = (await fake2.request("getState", {})) as AppState
+  assert.equal(st2.cowDb?.count, 6, "cow DB survives a restart via session.storage")
+  assert.equal(st2.history ?? null, null, "history overlay is not persisted")
+
   console.log(
     "smoke test OK —",
     renderCalls(fake).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (auto-scroll + simultaneous + v1.0.5 filters + v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (auto-scroll + simultaneous + v1.0.5 filters + v1.0.6 voice share/clear + v1.1.0 cow history lookup)",
   )
 }
 

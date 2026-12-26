@@ -1,9 +1,9 @@
 {
   "$schema": "./node_modules/@mentra/miniapp-cli/schema/miniapp.schema.json",
   "packageName": "io.github.kkhddr_cloud.pickle_g2",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "name": "피클 G2 체크리스트",
-  "description": "피클 알림과 붙여넣은 목록을 Even Realities G2 안경 화면에 고정 표시하고, 체크리스트와 현장 받아쓰기를 한 화면에서 — 음성 체크·받아쓰기 신호 필터 3종(호출어·개체/축산·전체)·받아쓰기 ON/OFF·자동 스크롤·말로 피클로 보내기/새로 시작·공유하는 체크리스트",
+  "description": "피클 알림과 붙여넣은 목록을 Even Realities G2 안경 화면에 고정 표시하고, 체크리스트·현장 받아쓰기 — 음성 체크·받아쓰기 신호 필터 3종·받아쓰기 ON/OFF·자동 스크롤·말로 피클로 보내기/새로 시작·음성 개체번호 이력 조회(마지막 수정일·차수·KPN·감정·특이사항)하는 체크리스트",
   "icon": "icon.png",
   "type": "standard",
   "minHostVersion": "1.42.0",

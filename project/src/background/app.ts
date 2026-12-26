@@ -14,18 +14,34 @@
  */
 
 import type {PhoneNotificationData, RenderElement, RenderResult, TranscriptionData, TypedMiniappSession} from "@mentra/miniapp/background"
-import type {AppState, Channels, ChecklistItem, DictateFilter, DictationNote, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
+import type {
+  AppState,
+  Channels,
+  ChecklistItem,
+  CowDb,
+  DictateFilter,
+  DictationNote,
+  DisplayDiagnostics,
+  HistoryView,
+  PickleNotification,
+  Settings,
+} from "../shared/channels"
+import {farmNamesOf, historyLines, parseCowDb, searchCows, todayISO} from "../shared/cowdb"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
 import {
   dictationNumbers,
   filterDictation,
   findItemIndexesByNumber,
+  isHistoryClose,
   matchDictationCommand,
   normalizeDictation,
+  parseCowLookup,
   parseVoice,
 } from "../shared/voice"
 
 const STORAGE_KEY = "pickleG2.state.v1"
+/** v1.1.0 — cow history DB JSON (phone-local only; never bundled or pushed). */
+const COWDB_KEY = "pickleG2.cowDb.v1"
 const MAX_NOTIFICATIONS = 30
 const MAX_NOTES = 200
 /** One glasses text line fits about this many em (Korean glyph = 1em, ASCII ≈ 0.55em). */
@@ -40,6 +56,8 @@ const DEFAULT_SETTINGS: Settings = {
   dictateEnabled: true,
   // 가장 잡담 차단이 확실한 호출어("기록"/"메모"/"피클") 모드가 기본.
   dictateFilter: "trigger",
+  // v1.1.0: DB가 로드돼 있으면 체크리스트에 없는 4자리 숫자 단독 발화도 이력 조회.
+  cowBareLookup: true,
 }
 
 function defaultSettings(): Settings {
@@ -51,6 +69,7 @@ function defaultSettings(): Settings {
     voiceControl: DEFAULT_SETTINGS.voiceControl,
     dictateEnabled: DEFAULT_SETTINGS.dictateEnabled,
     dictateFilter: DEFAULT_SETTINGS.dictateFilter,
+    cowBareLookup: DEFAULT_SETTINGS.cowBareLookup,
   }
 }
 
@@ -70,12 +89,16 @@ function freshState(): AppState {
     updatedAt: Date.now(),
     pages: 1,
     pageSize: 6,
+    cowDb: null,
+    history: null,
   }
 }
 
 let state: AppState = freshState()
 let session: TypedMiniappSession<Channels> | null = null
 let stateReady: Promise<void> = Promise.resolve()
+/** v1.1.0 — cow history DB loaded from phone storage (null until the user loads a file). */
+let cowDb: CowDb | null = null
 
 // Layout (raw device px). Even Realities G2 = 576 x 288.
 let canvasW = 576
@@ -316,6 +339,34 @@ async function renderGlasses(notifyUi = true): Promise<void> {
 
   updateLayout(s)
 
+  // v1.1.0 — 개체 이력 보기 화면: 체크리스트/받아쓰기 보드 대신 이력 오버레이를 고정 표시.
+  if (state.history && state.visible) {
+    const hLines = state.history.lines.map(fitLine)
+    const hMax = Math.max(1, hLines.length)
+    const historyBoard: RenderElement = {
+      type: "text",
+      id: BOARD_ID,
+      box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
+      text: hLines.join("\n"),
+      style: {breakMode: "word", overflow: "ellipsis", maxLines: hMax},
+    }
+    try {
+      const result = await s.display.render([historyBoard])
+      recordDisplayResult(result, false)
+      if (result.status === "blocked") scheduleRetry()
+      else {
+        retryCount = 0
+        cancelScheduledRetry()
+      }
+    } catch (err) {
+      console.warn("[pickle-g2] display.render(history) failed", err)
+      recordDisplayResult(null, false, err)
+      scheduleRetry()
+    }
+    if (notifyUi) pushState()
+    return
+  }
+
   const hasItems = state.items.length > 0
   const hasNotes = state.notes.length > 0
   if (!state.visible || (!hasItems && !hasNotes)) {
@@ -414,7 +465,11 @@ async function persist(): Promise<void> {
   if (!s) return
   state.updatedAt = Date.now()
   try {
-    await s.storage.set(STORAGE_KEY, JSON.stringify(state))
+    // 이력 오버레이·DB 오류는 화면용 임시 값 — 저장하지 않는다.
+    const save: AppState = {...state}
+    delete save.history
+    delete save.cowDbError
+    await s.storage.set(STORAGE_KEY, JSON.stringify(save))
   } catch (err) {
     console.warn("[pickle-g2] storage.set failed", err)
   }
@@ -465,13 +520,17 @@ function sanitizeSettings(value: unknown): Settings {
     voiceControl: typeof v.voiceControl === "boolean" ? v.voiceControl : DEFAULT_SETTINGS.voiceControl,
     dictateEnabled: typeof v.dictateEnabled === "boolean" ? v.dictateEnabled : DEFAULT_SETTINGS.dictateEnabled,
     dictateFilter: filter,
+    cowBareLookup: typeof v.cowBareLookup === "boolean" ? v.cowBareLookup : DEFAULT_SETTINGS.cowBareLookup,
   }
 }
 
 async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
   try {
     const raw = await s.storage.get(STORAGE_KEY)
-    if (!raw) return
+    if (!raw) {
+      await loadCowDbStore(s)
+      return
+    }
     const parsed = JSON.parse(raw) as Partial<AppState>
     const base = freshState()
     const items: ChecklistItem[] = []
@@ -544,6 +603,31 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
   } catch (err) {
     console.warn("[pickle-g2] loadState failed, starting fresh", err)
     state = freshState()
+  }
+
+  // v1.1.0 — 개체 이력 DB는 session.storage에만 저장된 폰 로컬 JSON에서 불러온다.
+  await loadCowDbStore(s)
+}
+
+/** v1.1.0 — read the cow history DB saved in phone storage (never bundled). */
+async function loadCowDbStore(s: TypedMiniappSession<Channels>): Promise<void> {
+  cowDb = null
+  state.cowDb = null
+  state.history = null
+  state.cowDbError = undefined
+  try {
+    const dbRaw = await s.storage.get(COWDB_KEY)
+    if (dbRaw) {
+      const parsedDb = parseCowDb(dbRaw)
+      if (parsedDb.ok) {
+        cowDb = parsedDb.db
+        state.cowDb = {count: parsedDb.db.cows.length, updatedAt: parsedDb.db.updatedAt}
+      } else {
+        state.cowDbError = `저장된 DB를 읽지 못했습니다: ${parsedDb.error}`
+      }
+    }
+  } catch (err) {
+    console.warn("[pickle-g2] cow DB load failed", err)
   }
 }
 
@@ -730,6 +814,56 @@ function shortLabel(text: string): string {
   return t.length > 14 ? `${t.slice(0, 14)}…` : t
 }
 
+// ---------------------------------------------------------------------------
+// v1.1.0 — 개체 이력 조회 (cowDb)
+// ---------------------------------------------------------------------------
+
+function checklistHasNumber(number: string): boolean {
+  return findItemIndexesByNumber([number], state.items).length > 0
+}
+
+/** Look up a cow number and pin its history on the glasses (or a no-DB / no-match message). */
+async function showCowHistory(number: string, farm?: string | null): Promise<void> {
+  const n = (number || "").trim()
+  const today = todayISO()
+  const farmName = (farm || "").trim() || null
+  let view: HistoryView
+  if (!cowDb) {
+    view = {
+      n,
+      farm: farmName,
+      matches: [],
+      total: 0,
+      noDb: true,
+      at: Date.now(),
+      lines: historyLines({n, farm: farmName, matches: [], total: 0, noDb: true}, today),
+    }
+    state.lastVoice = "이력 DB 없음 · 폰에서 파일 불러오기"
+  } else {
+    const {matches, total} = searchCows(cowDb, n, farmName, 4)
+    view = {
+      n,
+      farm: farmName,
+      matches,
+      total,
+      at: Date.now(),
+      lines: historyLines({n, farm: farmName, matches, total}, today),
+    }
+    state.lastVoice = total === 0 ? `이력: ${n} 등록된 개체 없음` : `이력: ${n} · ${total}건`
+  }
+  state.history = view
+  state.visible = true
+  retryCount = 0
+  await sync()
+}
+
+function closeCowHistory(): void {
+  if (!state.history) return
+  state.history = null
+  state.lastVoice = "이력 닫기 · 보드 복귀"
+  void sync()
+}
+
 /**
  * One final utterance → control command, checklist check/uncheck, or
  * dictated line. Unified (v1.0.4): no "기록 시작 / 기록 끝" switch — the
@@ -741,10 +875,46 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   if (!state.settings.voiceControl) return
   const spoken = (data.text || "").trim()
   if (!spoken) return
+  const s = session
+
+  // ── 0) v1.1.0 — 이력 보기 화면이 떠 있을 때 ───────────────────────
+  if (state.history) {
+    if (isHistoryClose(spoken)) {
+      state.history = null
+      state.lastVoice = "이력 닫기 · 보드 복귀"
+      await sync()
+      return
+    }
+    const again = parseCowLookup(spoken, farmNamesOf(cowDb))
+    if (again) {
+      // 이력 화면에서 번호를 다시 말하면(단독 4자리 포함) 그 개체로 이어서 조회.
+      await showCowHistory(again.number, again.farm)
+      return
+    }
+    // 다른 발화는 이력 화면을 닫고 기존 보드에서 처리한다.
+    state.history = null
+  }
 
   const res = parseVoice(spoken, state.items)
   const cmd = matchDictationCommand(spoken)
-  const s = session
+
+  // ── 0.5) v1.1.0 — 개체 이력 음성 조회 ─────────────────────────────
+  // "조회 3745" · "3745 조회" · "이력 3745" · "3745 이력" · "3745번" · "소 3745" ·
+  // "농장명 4496" → 조회. "3745"(단독)은 체크리스트에 없고 DB가 있을 때만.
+  if (res.intent === null) {
+    const lookup = parseCowLookup(spoken, farmNamesOf(cowDb))
+    if (lookup) {
+      const allowBare =
+        !lookup.explicit &&
+        cowDb !== null &&
+        state.settings.cowBareLookup !== false &&
+        !checklistHasNumber(lookup.number)
+      if (lookup.explicit || allowBare) {
+        await showCowHistory(lookup.number, lookup.farm)
+        return
+      }
+    }
+  }
 
   // ── 1) Control commands — never stored, independent of the dictation filter ──
   // v1.0.6 "피클로 보내" / "메모 보내": copy every note to the clipboard, then
@@ -954,6 +1124,12 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
             "주사",
             "난포",
             "황체",
+            "조회",
+            "이력",
+            "닫아",
+            "목록",
+            "복귀",
+            "소 번호",
           ],
         }),
       ).catch((err) => {
@@ -1181,6 +1357,72 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
       return {ok: false, error: err instanceof Error ? err.message : String(err)}
     }
   })
+
+  // ── v1.1.0 개체 이력 DB (폰 UI에서 파일·붙여넣기 → session.storage에만 저장) ──
+  s.ui.handle("loadCowDb", async ({text}) => {
+    await stateReady
+    const parsedDb = parseCowDb(text || "")
+    if (!parsedDb.ok) {
+      state.cowDbError = parsedDb.error
+      pushState()
+      return cloneState()
+    }
+    cowDb = parsedDb.db
+    state.cowDb = {count: cowDb.cows.length, updatedAt: cowDb.updatedAt}
+    state.cowDbError = undefined
+    try {
+      await s.storage.set(COWDB_KEY, JSON.stringify(cowDb))
+    } catch (err) {
+      console.warn("[pickle-g2] cow DB storage.set failed", err)
+      state.cowDbError = "저장소에 DB를 저장하지 못했습니다"
+    }
+    state.lastVoice = `개체 이력 DB 불러옴 · ${cowDb.cows.length}두`
+    return sync()
+  })
+
+  s.ui.handle("clearCowDb", async () => {
+    await stateReady
+    cowDb = null
+    state.cowDb = null
+    state.cowDbError = undefined
+    state.history = null
+    try {
+      await s.storage.delete(COWDB_KEY)
+    } catch (err) {
+      console.warn("[pickle-g2] cow DB storage.delete failed", err)
+    }
+    state.lastVoice = "개체 이력 DB 비움"
+    return sync()
+  })
+
+  s.ui.handle("lookupCow", async ({query}) => {
+    await stateReady
+    const q = (query || "").trim()
+    if (!q) return cloneState()
+    const look = parseCowLookup(q, farmNamesOf(cowDb))
+    let num = look ? look.number : ""
+    const farm = look ? look.farm : null
+    if (!num) {
+      const m = /\d{3,4}/.exec(q.replace(/\s+/g, ""))
+      num = m ? m[0] : ""
+    }
+    if (!num) {
+      state.cowDbError = "4자리 개체번호를 입력하세요"
+      pushState()
+      return cloneState()
+    }
+    await showCowHistory(num, farm)
+    return cloneState()
+  })
+
+  s.ui.handle("closeHistory", async () => {
+    await stateReady
+    if (state.history) {
+      state.history = null
+      state.lastVoice = "이력 닫기 · 보드 복귀"
+    }
+    return sync()
+  })
 }
 
 
@@ -1198,6 +1440,12 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // Glasses input: touch gestures and (optional) button (unified board).
   s.input.onTouch((touch) => {
     const kind = touch && typeof touch.kind === "string" ? touch.kind : ""
+    // v1.1.0 — 이력 보기 화면에서는 한 번 탭 = 닫고 보드 복귀.
+    if (state.history) {
+      if (kind === "single_tap") closeCowHistory()
+      else if (kind === "long_press") toggleVisible()
+      return
+    }
     if (kind === "swipe_up") nextPage()
     else if (kind === "swipe_down") prevPage()
     else if (kind === "single_tap") checkNextOnPage()
@@ -1213,6 +1461,7 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
 
   s.input.onButtonPress((press) => {
     if (press && press.pressType === "long") toggleVisible()
+    else if (state.history) closeCowHistory()
     else nextPage()
   })
 

@@ -696,3 +696,38 @@ h2 {
   pointer-events: none;
   z-index: 50;
 }
+
+/* ── v1.1.0 개체 이력 DB ─────────────────────────────── */
+.file-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.db-lookup {
+  margin-top: 8px;
+}
+
+.db-history {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card2);
+}
+
+.db-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 0.95rem;
+}
+
+.db-history .items {
+  gap: 6px;
+}

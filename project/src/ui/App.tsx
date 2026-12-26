@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState} from "react"
+import {useEffect, useRef, useState, type ChangeEvent} from "react"
 import type {AppState, DictateFilter, Settings} from "../shared/channels"
 
 const FILTER_OPTIONS: Array<{value: DictateFilter; label: string; example: string}> = [
@@ -39,6 +39,9 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editText, setEditText] = useState("")
+  const [dbPaste, setDbPaste] = useState("")
+  const [lookupQuery, setLookupQuery] = useState("")
+  const [confirmClearDb, setConfirmClearDb] = useState(false)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const showToast = (msg: string): void => {
@@ -265,9 +268,76 @@ export function App() {
     s.lastVoice ||
     (s.settings.voiceControl
       ? s.settings.dictateEnabled
-        ? `말해보세요: ${curFilter.example} · "3745 완료" · "피클로 보내" · "새로 시작"`
+        ? `말해보세요: ${curFilter.example} · "3745 완료" · "조회 3157" · "피클로 보내" · "새로 시작"`
         : '받아쓰기 꺼짐 — "3745 완료" 체크는 됨 · "받아쓰기 켜"로 켜기'
       : "음성 체크 꺼짐 (설정에서 켜기)")
+
+  // ── v1.1.0 개체 이력 DB ────────────────────────────────────────
+  const loadDbText = async (text: string, okMsg: string): Promise<void> => {
+    try {
+      setError(null)
+      const next = await mentra.request("loadCowDb", {text})
+      setState(next)
+      if (next.cowDbError) showToast(`DB 오류: ${next.cowDbError}`)
+      else showToast(okMsg)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const onDbFile = async (e: ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const file = e.target.files && e.target.files[0]
+    if (!file) return
+    try {
+      const text =
+        typeof file.text === "function"
+          ? await file.text()
+          : await new Promise<string>((resolve, reject) => {
+              const r = new FileReader()
+              r.onload = () => resolve(String(r.result || ""))
+              r.onerror = () => reject(r.error)
+              r.readAsText(file)
+            })
+      await loadDbText(text, `개체 DB 불러옴 · ${file.name}`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+    e.target.value = ""
+  }
+
+  const submitDbPaste = async (): Promise<void> => {
+    const text = dbPaste.trim()
+    if (!text) return
+    await loadDbText(text, "개체 DB 불러옴 (붙여넣기)")
+    setDbPaste("")
+  }
+
+  const onClearDb = (): void => {
+    if (!confirmClearDb) {
+      setConfirmClearDb(true)
+      setTimeout(() => setConfirmClearDb(false), 3000)
+      return
+    }
+    setConfirmClearDb(false)
+    void run(mentra.request("clearCowDb", {}))
+    showToast("개체 DB 비움")
+  }
+
+  const submitLookup = async (): Promise<void> => {
+    const q = lookupQuery.trim()
+    if (!q) return
+    try {
+      setError(null)
+      const next = await mentra.request("lookupCow", {query: q})
+      setState(next)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const closeHistory = (): void => {
+    void run(mentra.request("closeHistory", {}))
+  }
 
   return (
     <div className="app">
@@ -539,6 +609,113 @@ export function App() {
         </div>
       </section>
 
+      {/* ── 2.5) 개체 이력 DB (v1.1.0) ─────────────────────────── */}
+      <section className="card">
+        <div className="card-head">
+          <h2>🐄 개체 이력 DB</h2>
+          <span className="muted small">
+            {s.cowDb ? `${s.cowDb.count.toLocaleString()}두 · ${s.cowDb.updatedAt || "업데이트 시각 없음"}` : "없음"}
+          </span>
+        </div>
+
+        {s.cowDbError ? <div className="error">DB 오류: {s.cowDbError}</div> : null}
+
+        <p className="muted small">
+          {s.cowDb
+            ? '이력 DB는 폰에만 저장돼 있어요(공개 저장소에 올라가지 않음). 안경에 대고 "조회 3157" · "3157 이력" · "3157번" · "소 3157" · "다솜목장 4496"처럼 말하거나, 체크리스트에 없는 번호만 말해도 이력이 떠요.'
+            : '번식개체에서 뽑은 개체 이력 JSON 파일(또는 붙여넣기)을 불러오면 안경에서 개체번호로 이력을 조회할 수 있어요.'}
+        </p>
+
+        <div className="addrow">
+          <label className="btn primary small-btn file-btn">
+            📂 파일 불러오기 (.json)
+            <input
+              type="file"
+              accept=".json,application/json"
+              style={{display: "none"}}
+              onChange={(e) => void onDbFile(e)}
+            />
+          </label>
+          <button
+            type="button"
+            className={`btn ${confirmClearDb ? "danger" : "ghost"} small-btn`}
+            disabled={!s.cowDb}
+            onClick={onClearDb}
+          >
+            {confirmClearDb ? "정말 DB 비우기" : "DB 비우기"}
+          </button>
+        </div>
+
+        <textarea
+          className="textarea"
+          rows={3}
+          placeholder='또는 개체 DB JSON을 여기에 붙여넣으세요 ({"updatedAt":"...","cows":[...]})'
+          value={dbPaste}
+          onChange={(e) => setDbPaste(e.target.value)}
+        />
+        <div className="actions">
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!dbPaste.trim()}
+            onClick={() => void submitDbPaste()}
+          >
+            JSON 불러오기
+          </button>
+        </div>
+
+        <div className="addrow db-lookup">
+          <input
+            className="input"
+            type="text"
+            inputMode="numeric"
+            placeholder="개체번호 4자리 (예: 3157, 다솜목장 4496)"
+            value={lookupQuery}
+            onChange={(e) => setLookupQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void submitLookup()
+            }}
+          />
+          <button type="button" className="btn primary" disabled={!lookupQuery.trim()} onClick={() => void submitLookup()}>
+            안경에 띄우기
+          </button>
+        </div>
+
+        {s.history ? (
+          <div className="db-history">
+            <div className="db-history-head">
+              <b>
+                안경 표시 중: {s.history.n}
+                {s.history.farm ? ` · ${s.history.farm}` : ""}
+              </b>
+              <button type="button" className="btn ghost small-btn" onClick={closeHistory}>
+                이력 닫기
+              </button>
+            </div>
+            {s.history.matches.length === 0 ? (
+              <p className="muted small">
+                {s.history.noDb ? "이력 DB가 없어요. 위에서 파일을 불러오세요." : "등록된 개체가 없어요."}
+              </p>
+            ) : (
+              <div className="items">
+                {s.history.matches.map((c) => (
+                  <div className="item note" key={c.id}>
+                    <span className="text">
+                      <b>
+                        {c.f} {c.n}
+                      </b>{" "}
+                      ({c.full.replace(/\s+/g, "-")}) · 수정 {c.ai || "-"}
+                      {c.r > 0 ? ` · ${c.r}차` : ""} · KPN {c.k || "-"} · {c.p || "-"}
+                      {c.m ? ` · 특이 ${c.m}` : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
+      </section>
+
       {/* ── 3) 붙여넣기 ─────────────────────────────────────────── */}
       <section className="card">
         <h2>목록 붙여넣기</h2>
@@ -633,8 +810,17 @@ export function App() {
               안경 마이크에 대고 <b>"3745 완료"</b>, <b>"3745 취소"</b>, {curFilter.example}, <b>"다음 페이지"</b>,{" "}
               <b>"방금 삭제"</b>, <b>"화면 숨겨"</b>, <b>"되돌리기"</b>, <b>"받아쓰기 켜/꺼"</b>, <b>"피클로 보내"</b>,{" "}
               <b>"새로 시작"</b>처럼 말합니다. 받아쓰기 신호
-              필터는 받아쓰기 카드 위 칩에서 1탭으로 바꿉니다.
+              필터는 받아쓰기 카드 위 칩에서 1탭으로 바꿉니다. 개체 이력은 <b>"조회 3157"</b> · <b>"3157번"</b> ·{" "}
+              <b>"다솜목장 4496"</b>처럼 말합니다.
             </p>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={s.settings.cowBareLookup !== false}
+                onChange={(e) => updateSettings({cowBareLookup: e.target.checked})}
+              />
+              <span>개체번호만 말해도 이력 조회 (DB 있고 체크리스트에 없을 때)</span>
+            </label>
             <label className="switch">
               <input
                 type="checkbox"
@@ -738,7 +924,7 @@ export function App() {
         <ul>
           <li>위로 스와이프 → 다음 페이지</li>
           <li>아래로 스와이프 → 이전 페이지</li>
-          <li>한 번 탭 → 지금 페이지의 첫 미완료 항목 완료(✓)</li>
+          <li>한 번 탭 → 지금 페이지의 첫 미완료 항목 완료(✓) · 이력 화면이 떠 있을 땐 이력 닫고 보드 복귀</li>
           <li>두 번 탭 → 방금 완료한 항목 되돌리기</li>
           <li>길게 누르기 → 안경 화면 표시 ↔ 숨김</li>
           <li>세 번 탭 → 첫 페이지 · 최신 받아쓰기로</li>
@@ -778,6 +964,13 @@ export function App() {
             <b>"새로 시작"</b> / <b>"전체 삭제"</b> / <b>"모두 지워"</b> / <b>"다 지워"</b> / <b>"화면 비워"</b> /{" "}
             <b>"메모 비워"</b> / <b>"초기화"</b> → 체크리스트와 받아쓰기 메모를 모두 비우고 안경에 "✓ 화면 비움 · 새로 시작"을 2초
             띄운 뒤 백지로 (필터·받아쓰기 ON/OFF와 무관하게 동작, 메모에 안 쌓임)
+          </li>
+          <li>
+            <b>개체 이력 조회</b>: <b>"조회 3157"</b> / <b>"3157 조회"</b> / <b>"이력 3157"</b> / <b>"3157 이력"</b> /{" "}
+            <b>"3157번"</b> / <b>"소 3157"</b> / <b>"다솜목장 4496"</b>(농장명) → 안경에 이력 표시 (마지막 수정일·경과일·차수 · KPN·감정 ·
+            특이사항). 이력 DB가 있고 체크리스트에 없는 번호면 <b>"3157"</b>만 말해도 조회. 여러 농장에 같은 번호가 있으면 2~4건을
+            각 2줄로 요약하고, 없으면 "등록된 개체 없음", DB가 없으면 "이력 DB 없음 · 폰에서 파일 불러오기". 이력 화면에서{" "}
+            <b>한 번 탭</b> 또는 <b>"닫아"</b> / <b>"목록"</b> / <b>"체크리스트"</b> / <b>"복귀"</b> → 보드로 복귀
           </li>
         </ul>
         <p className="muted small">
