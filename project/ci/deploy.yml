@@ -1,0 +1,68 @@
+# GitHub Actions로 빌드·배포할 때 쓰는 워크플로 템플릿.
+# 저장소에 workflows 쓰기 권한이 있으면 `.github/workflows/deploy.yml`로 옮기고,
+# 저장소 Settings → Pages → Source를 **GitHub Actions** 로 바꾸세요.
+# (Pages를 `Deploy from a branch → main / (root)` 로 쓰는 경우엔 이 파일이 필요 없습니다.
+#  저장소 루트에 이미 pack된 산출물이 들어 있기 때문입니다.)
+
+name: Build and deploy pickle-g2 to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "project/src/**"
+      - "project/miniapp.json"
+      - "project/package.json"
+      - "project/bun.lock"
+      - "project/build.ts"
+      - "project/icon.png"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pickle-g2-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        working-directory: project
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        working-directory: project
+        run: bun run typecheck
+
+      - name: Pack with Mentra miniapp CLI
+        working-directory: project
+        run: bunx @mentra/miniapp-cli@0.1.0-dev.5 pack --url https://kkhddr-cloud.github.io/pickle-g2/
+
+      - name: Assemble site folder
+        run: |
+          mkdir -p site
+          cp project/build/miniapp.json site/miniapp.json
+          cp project/build/icon.png site/icon.png
+          cp project/build/*.zip site/
+          cp index.html site/index.html
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4

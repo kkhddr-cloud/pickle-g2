@@ -1,0 +1,7 @@
+project/node_modules/
+project/dist/
+project/build/
+project/.env
+project/.env.local
+*.tgz
+.DS_Store

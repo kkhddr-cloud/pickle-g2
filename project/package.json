@@ -1,0 +1,22 @@
+{
+  "name": "io.github.kkhddr_cloud.pickle_g2",
+  "private": true,
+  "scripts": {
+    "dev": "mentra-miniapp dev",
+    "build": "bun run build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun run test/smoke.ts",
+    "pack": "mentra-miniapp pack --url https://kkhddr-cloud.github.io/pickle-g2/"
+  },
+  "dependencies": {
+    "@mentra/miniapp": "3.5.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@mentra/miniapp-cli": "0.1.0-dev.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.6.0"
+  }
+}

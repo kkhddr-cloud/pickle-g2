@@ -1,0 +1,564 @@
+/**
+ * 피클 G2 체크리스트 — background layer (always-on JSContext).
+ *
+ *  - Reads phone notifications (READ_NOTIFICATIONS) and, when they come from
+ *    Pickle or match a user keyword, parses the text into a checklist and
+ *    pins it on the Even Realities G2 display (576x288) with no durationMs,
+ *    so it stays until the user changes or clears it.
+ *  - Long lists are paged; glasses touch / button gestures move pages,
+ *    check items, undo, and toggle the display.
+ *  - Talks to the on-demand UI WebView over `session.ui` (typed channels).
+ *
+ * Background runtime is a bare JS engine: no DOM, no Node APIs. Only
+ * ECMAScript + the documented session.* modules are used here.
+ */
+
+import type {PhoneNotificationData, RenderElement, TypedMiniappSession} from "@mentra/miniapp/background"
+import type {AppState, Channels, ChecklistItem, PickleNotification, Settings} from "../shared/channels"
+import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
+
+const STORAGE_KEY = "pickleG2.state.v1"
+const MAX_NOTIFICATIONS = 30
+
+const DEFAULT_SETTINGS: Settings = {
+  keywords: ["[", "수정", "권영학", "여성일", "체크"],
+  apps: ["Pickle", "피클"],
+  autoPin: true,
+  listen: true,
+}
+
+function defaultSettings(): Settings {
+  return {
+    keywords: [...DEFAULT_SETTINGS.keywords],
+    apps: [...DEFAULT_SETTINGS.apps],
+    autoPin: DEFAULT_SETTINGS.autoPin,
+    listen: DEFAULT_SETTINGS.listen,
+  }
+}
+
+function freshState(): AppState {
+  return {
+    title: "",
+    items: [],
+    page: 0,
+    visible: true,
+    sourceId: null,
+    notifications: [],
+    settings: defaultSettings(),
+    lastChecked: null,
+    updatedAt: Date.now(),
+    pages: 1,
+    pageSize: 6,
+  }
+}
+
+let state: AppState = freshState()
+let session: TypedMiniappSession<Channels> | null = null
+let stateReady: Promise<void> = Promise.resolve()
+
+// Layout (raw device px). Even Realities G2 = 576 x 288.
+let canvasW = 576
+let canvasH = 288
+let headerH = 40
+let lineH = 36
+let pageSize = 6
+
+let retryCount = 0
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+function newId(prefix = ""): string {
+  try {
+    const c = (globalThis as {crypto?: {randomUUID?: () => string}}).crypto
+    if (c && typeof c.randomUUID === "function") {
+      return prefix + c.randomUUID().slice(0, 8)
+    }
+  } catch {
+    // fall through
+  }
+  return prefix + Math.random().toString(36).slice(2, 10)
+}
+
+function cloneState(): AppState {
+  const snap = JSON.parse(JSON.stringify(state)) as AppState
+  snap.pages = pageCount()
+  snap.pageSize = pageSize
+  return snap
+}
+
+// ---------------------------------------------------------------------------
+// Layout & rendering
+// ---------------------------------------------------------------------------
+
+function updateLayout(s: TypedMiniappSession<Channels>): void {
+  const d = s.capabilities?.display
+  const w = Number(d?.width) || 576
+  const h = Number(d?.height) || 288
+  canvasW = w
+  canvasH = h
+  headerH = Math.max(30, Math.round(h * 0.14)) // 40 on 288
+  lineH = Math.max(26, Math.round(h * 0.125)) // 36 on 288
+  pageSize = Math.max(1, Math.floor((h - headerH - 2) / lineH)) // 6 on 288
+}
+
+function pageCount(): number {
+  return Math.max(1, Math.ceil(state.items.length / pageSize))
+}
+
+function clampPage(): void {
+  const pages = pageCount()
+  if (state.page > pages - 1) state.page = pages - 1
+  if (state.page < 0) state.page = 0
+}
+
+function scheduleRetry(): void {
+  if (retryCount >= 12) return
+  retryCount += 1
+  if (retryTimer) clearTimeout(retryTimer)
+  retryTimer = setTimeout(() => {
+    retryTimer = null
+    void renderGlasses()
+  }, 2000)
+}
+
+/**
+ * Draw the current page. No durationMs is passed, so the frame is pinned on
+ * the glasses until we render again or clear with render([]).
+ */
+async function renderGlasses(): Promise<void> {
+  const s = session
+  if (!s) return
+
+  if (!state.visible || state.items.length === 0) {
+    await s.display.render([])
+    return
+  }
+
+  clampPage()
+  const pages = pageCount()
+  const start = state.page * pageSize
+  const slice = state.items.slice(start, start + pageSize)
+  let done = 0
+  for (const it of state.items) if (it.done) done += 1
+
+  const title = state.title.trim() || "체크리스트"
+  const header = `${title}  ${state.page + 1}/${pages}  ✓ ${done}/${state.items.length}`
+
+  const elements: RenderElement[] = [
+    {
+      type: "text",
+      id: "header",
+      box: {x: 6, y: 0, w: canvasW - 12, h: headerH - 4},
+      text: header,
+      style: {maxLines: 1, overflow: "ellipsis", breakMode: "word"},
+    },
+  ]
+
+  for (let i = 0; i < slice.length; i++) {
+    const item = slice[i] as ChecklistItem
+    elements.push({
+      type: "text",
+      id: `item-${i}`,
+      box: {x: 6, y: headerH + i * lineH, w: canvasW - 12, h: lineH - 2},
+      text: `${item.done ? "✓" : "□"} ${item.text}`,
+      style: {maxLines: 1, overflow: "ellipsis", breakMode: "word"},
+    })
+  }
+
+  const result = await s.display.render(elements)
+  if (result.status === "blocked") {
+    // Another miniapp owns the display right now — try again shortly.
+    scheduleRetry()
+  } else {
+    retryCount = 0
+  }
+}
+
+// ---------------------------------------------------------------------------
+// State persistence / sync
+// ---------------------------------------------------------------------------
+
+async function persist(): Promise<void> {
+  const s = session
+  if (!s) return
+  state.updatedAt = Date.now()
+  try {
+    await s.storage.set(STORAGE_KEY, JSON.stringify(state))
+  } catch (err) {
+    console.warn("[pickle-g2] storage.set failed", err)
+  }
+}
+
+function pushState(): void {
+  const s = session
+  if (!s) return
+  try {
+    if (s.ui.isOpen()) s.ui.send("state", cloneState())
+  } catch {
+    // no WebView bound
+  }
+}
+
+async function sync(rerender = true): Promise<AppState> {
+  clampPage()
+  await persist()
+  pushState()
+  if (rerender) await renderGlasses()
+  return cloneState()
+}
+
+function sanitizeStringList(value: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback]
+  const out: string[] = []
+  for (const v of value) {
+    if (typeof v !== "string") continue
+    const t = v.trim()
+    if (!t) continue
+    if (out.indexOf(t) === -1) out.push(t)
+    if (out.length >= 40) break
+  }
+  return out
+}
+
+function sanitizeSettings(value: unknown): Settings {
+  const v = (value && typeof value === "object" ? value : {}) as Partial<Settings>
+  return {
+    keywords: sanitizeStringList(v.keywords, DEFAULT_SETTINGS.keywords),
+    apps: sanitizeStringList(v.apps, DEFAULT_SETTINGS.apps),
+    autoPin: typeof v.autoPin === "boolean" ? v.autoPin : DEFAULT_SETTINGS.autoPin,
+    listen: typeof v.listen === "boolean" ? v.listen : DEFAULT_SETTINGS.listen,
+  }
+}
+
+async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
+  try {
+    const raw = await s.storage.get(STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as Partial<AppState>
+    const base = freshState()
+    const items: ChecklistItem[] = []
+    if (Array.isArray(parsed.items)) {
+      for (const it of parsed.items) {
+        if (!it || typeof it.text !== "string") continue
+        const text = it.text.trim()
+        if (!text) continue
+        items.push({
+          id: typeof it.id === "string" && it.id ? it.id : newId("i"),
+          text,
+          done: it.done === true,
+        })
+      }
+    }
+    const notifications: PickleNotification[] = []
+    if (Array.isArray(parsed.notifications)) {
+      for (const n of parsed.notifications) {
+        if (!n || typeof n !== "object") continue
+        if (typeof n.id !== "string") continue
+        notifications.push({
+          id: n.id,
+          app: typeof n.app === "string" ? n.app : "",
+          packageName: typeof n.packageName === "string" ? n.packageName : "",
+          title: typeof n.title === "string" ? n.title : "",
+          content: typeof n.content === "string" ? n.content : "",
+          timestamp: typeof n.timestamp === "number" ? n.timestamp : 0,
+          matchedBy: n.matchedBy === "keyword" ? "keyword" : "app",
+          items: Array.isArray(n.items)
+            ? n.items
+                .filter((x) => x && typeof x.text === "string")
+                .map((x) => ({id: typeof x.id === "string" ? x.id : newId("n"), text: x.text, done: x.done === true}))
+            : [],
+        })
+        if (notifications.length >= MAX_NOTIFICATIONS) break
+      }
+    }
+    state = {
+      title: typeof parsed.title === "string" ? parsed.title : "",
+      items,
+      page: typeof parsed.page === "number" && parsed.page >= 0 ? Math.floor(parsed.page) : 0,
+      visible: parsed.visible !== false,
+      sourceId: typeof parsed.sourceId === "string" ? parsed.sourceId : null,
+      notifications,
+      settings: sanitizeSettings(parsed.settings ?? base.settings),
+      lastChecked: parsed.lastChecked && typeof parsed.lastChecked.id === "string" ? parsed.lastChecked : null,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+      pages: 1,
+      pageSize,
+    }
+    clampPage()
+  } catch (err) {
+    console.warn("[pickle-g2] loadState failed, starting fresh", err)
+    state = freshState()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Checklist actions
+// ---------------------------------------------------------------------------
+
+function setItemsFromParsed(
+  title: string,
+  lines: ParsedLine[],
+  sourceId: string | null,
+  carryFrom?: ChecklistItem[],
+): void {
+  const prevDone = new Map<string, boolean>()
+  if (carryFrom) {
+    for (const it of carryFrom) prevDone.set(it.text, it.done)
+  }
+  state.items = lines.map((ln) => ({
+    id: newId("i"),
+    text: ln.text,
+    done: ln.done || prevDone.get(ln.text) === true,
+  }))
+  state.title = title
+  state.sourceId = sourceId
+  state.page = 0
+  state.visible = true
+  state.lastChecked = null
+  retryCount = 0
+}
+
+function pageRange(): {start: number; end: number} {
+  const start = state.page * pageSize
+  return {start, end: Math.min(state.items.length, start + pageSize)}
+}
+
+function nextPage(): void {
+  const pages = pageCount()
+  if (pages <= 1) return
+  state.page = (state.page + 1) % pages
+  void sync()
+}
+
+function prevPage(): void {
+  const pages = pageCount()
+  if (pages <= 1) return
+  state.page = (state.page - 1 + pages) % pages
+  void sync()
+}
+
+function checkNextOnPage(): void {
+  if (!state.visible || state.items.length === 0) return
+  const {start, end} = pageRange()
+  for (let i = start; i < end; i++) {
+    const it = state.items[i] as ChecklistItem
+    if (!it.done) {
+      it.done = true
+      state.lastChecked = {id: it.id, at: Date.now()}
+      void sync()
+      return
+    }
+  }
+}
+
+function undoLastCheck(): void {
+  const last = state.lastChecked
+  if (!last) return
+  const it = state.items.find((x) => x.id === last.id)
+  if (it && it.done) {
+    it.done = false
+    state.lastChecked = null
+    void sync()
+  }
+}
+
+function toggleVisible(): void {
+  state.visible = !state.visible
+  if (state.visible) retryCount = 0
+  void sync()
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+async function handleNotification(n: PhoneNotificationData): Promise<void> {
+  await stateReady
+  if (!state.settings.listen) return
+
+  const kind = matchNotification(n.app || "", n.packageName || "", n.title || "", n.content || "", state.settings)
+  if (!kind) return
+
+  const parsed = parseNotification(n.title || "", n.content || "")
+  const timestamp = typeof n.timestamp === "number" && n.timestamp > 0 ? n.timestamp : Date.now()
+  const id = n.notificationId || `ts-${timestamp}`
+
+  const entry: PickleNotification = {
+    id,
+    app: n.app || "",
+    packageName: n.packageName || "",
+    title: n.title || "",
+    content: (n.content || "").slice(0, 4000),
+    timestamp,
+    matchedBy: kind,
+    items: parsed.items.map((ln, i) => ({id: `n-${i}`, text: ln.text, done: ln.done})),
+  }
+
+  const others = state.notifications.filter((x) => x.id !== id)
+  state.notifications = [entry, ...others].slice(0, MAX_NOTIFICATIONS)
+
+  if (state.settings.autoPin && parsed.items.length > 0) {
+    const sourceId = `notif:${id}`
+    // Same notification reposted: keep the checks the user already made.
+    const carry = state.sourceId === sourceId ? state.items : undefined
+    setItemsFromParsed(parsed.title, parsed.items, sourceId, carry)
+  }
+
+  await sync()
+}
+
+// ---------------------------------------------------------------------------
+// UI RPC plumbing
+// ---------------------------------------------------------------------------
+
+function registerUi(s: TypedMiniappSession<Channels>): void {
+  s.ui.onOpen(() => {
+    void stateReady.then(() => {
+      try {
+        s.ui.send("state", cloneState())
+      } catch {
+        // WebView just closed
+      }
+    })
+  })
+
+  s.ui.handle("getState", async () => {
+    await stateReady
+    return cloneState()
+  })
+
+  s.ui.handle("setText", async ({text, title}) => {
+    await stateReady
+    const parsed = parseChecklist(text || "")
+    if (parsed.lines.length === 0) return cloneState()
+    const finalTitle = (title || "").trim() || parsed.heading || "체크리스트"
+    setItemsFromParsed(finalTitle, parsed.lines, "manual")
+    return sync()
+  })
+
+  s.ui.handle("toggleItem", async ({id}) => {
+    await stateReady
+    const it = state.items.find((x) => x.id === id)
+    if (it) {
+      it.done = !it.done
+      state.lastChecked = it.done ? {id: it.id, at: Date.now()} : null
+    }
+    return sync()
+  })
+
+  s.ui.handle("removeItem", async ({id}) => {
+    await stateReady
+    const before = state.items.length
+    state.items = state.items.filter((x) => x.id !== id)
+    if (state.items.length !== before) state.lastChecked = null
+    return sync()
+  })
+
+  s.ui.handle("setPage", async ({page}) => {
+    await stateReady
+    const pages = pageCount()
+    const p = typeof page === "number" && !Number.isNaN(page) ? Math.floor(page) : 0
+    state.page = Math.min(Math.max(p, 0), pages - 1)
+    return sync()
+  })
+
+  s.ui.handle("setVisible", async ({visible}) => {
+    await stateReady
+    state.visible = visible === true
+    if (state.visible) retryCount = 0
+    return sync()
+  })
+
+  s.ui.handle("clearAll", async () => {
+    await stateReady
+    state.items = []
+    state.title = ""
+    state.sourceId = null
+    state.page = 0
+    state.lastChecked = null
+    return sync()
+  })
+
+  s.ui.handle("pinNotification", async ({id}) => {
+    await stateReady
+    const entry = state.notifications.find((x) => x.id === id)
+    if (!entry) return cloneState()
+    const lines: ParsedLine[] = entry.items.map((it) => ({text: it.text, done: it.done}))
+    if (lines.length === 0) return cloneState()
+    const parsedTitle = parseNotification(entry.title, entry.content).title || "피클 체크리스트"
+    setItemsFromParsed(parsedTitle, lines, `notif:${entry.id}`)
+    return sync()
+  })
+
+  s.ui.handle("deleteNotification", async ({id}) => {
+    await stateReady
+    state.notifications = state.notifications.filter((x) => x.id !== id)
+    return sync(false)
+  })
+
+  s.ui.handle("setSettings", async ({settings}) => {
+    await stateReady
+    state.settings = sanitizeSettings(settings)
+    return sync(false)
+  })
+}
+
+
+// ---------------------------------------------------------------------------
+// Startup (also called by the smoke test with a fake session)
+// ---------------------------------------------------------------------------
+
+export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<void> {
+  session = s
+  updateLayout(s)
+
+  // Register UI handlers before any await, as the SDK advises.
+  registerUi(s)
+
+  // Glasses input: touch gestures and (optional) button.
+  s.input.onTouch((touch) => {
+    const kind = touch && typeof touch.kind === "string" ? touch.kind : ""
+    if (kind === "swipe_up") nextPage()
+    else if (kind === "swipe_down") prevPage()
+    else if (kind === "single_tap") checkNextOnPage()
+    else if (kind === "double_tap") undoLastCheck()
+    else if (kind === "long_press") toggleVisible()
+    else if (kind === "triple_tap") {
+      if (state.page !== 0) {
+        state.page = 0
+        void sync()
+      }
+    }
+  })
+
+  s.input.onButtonPress((press) => {
+    if (press && press.pressType === "long") toggleVisible()
+    else nextPage()
+  })
+
+  // Phone notifications: Pickle / keyword matches.
+  s.phone.notifications.on((data) => {
+    void handleNotification(data).catch((err) => {
+      console.warn("[pickle-g2] notification handling failed", err)
+    })
+  })
+
+  // Lifecycle
+  s.on("ready", () => {
+    updateLayout(s)
+    void stateReady.then(() => renderGlasses())
+  })
+
+  s.on("visibility", (v) => {
+    if (v === "foreground") void stateReady.then(() => renderGlasses())
+  })
+
+  stateReady = loadState(s)
+  await stateReady
+  clampPage()
+  await renderGlasses()
+}
+
+/** Test hook: the current state snapshot (same shape the UI receives). */
+export function getStateForTest(): AppState {
+  return cloneState()
+}

@@ -1,0 +1,397 @@
+import {useEffect, useState} from "react"
+import type {AppState, Settings} from "../shared/channels"
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`
+}
+
+function formatTime(ts: number): string {
+  if (!ts) return ""
+  const d = new Date(ts)
+  const now = new Date()
+  const sameDay =
+    d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  if (sameDay) return hm
+  return `${d.getMonth() + 1}/${d.getDate()} ${hm}`
+}
+
+export function App() {
+  const [state, setState] = useState<AppState | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [pasteTitle, setPasteTitle] = useState("")
+  const [pasteText, setPasteText] = useState("")
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [newKeyword, setNewKeyword] = useState("")
+  const [newApp, setNewApp] = useState("")
+  const [showSettings, setShowSettings] = useState(false)
+
+  const run = async (p: Promise<AppState>): Promise<void> => {
+    try {
+      setError(null)
+      const next = await p
+      setState(next)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  useEffect(() => {
+    const off = mentra.on("state", (s) => {
+      setState(s)
+    })
+    void run(mentra.request("getState", {}))
+    return off
+  }, [])
+
+  if (!state) {
+    return (
+      <div className="app">
+        <header className="topbar">
+          <h1>피클 G2 체크리스트</h1>
+        </header>
+        <p className="muted center">불러오는 중…</p>
+      </div>
+    )
+  }
+
+  const s = state
+  const items = s.items
+  const total = items.length
+  const done = items.filter((it) => it.done).length
+  const pages = Math.max(1, s.pages || 1)
+  const pageSize = Math.max(1, s.pageSize || 6)
+  const pageStart = s.page * pageSize
+  const pageEnd = pageStart + pageSize
+  const canPrev = s.page > 0
+  const canNext = s.page < pages - 1
+
+  const submitPaste = (): void => {
+    const text = pasteText.trim()
+    if (!text) return
+    setPasteText("")
+    void run(mentra.request("setText", {text, title: pasteTitle.trim()}))
+  }
+
+  const onClear = (): void => {
+    if (!confirmClear) {
+      setConfirmClear(true)
+      setTimeout(() => setConfirmClear(false), 3000)
+      return
+    }
+    setConfirmClear(false)
+    void run(mentra.request("clearAll", {}))
+  }
+
+  const updateSettings = (patch: Partial<Settings>): void => {
+    void run(mentra.request("setSettings", {settings: {...s.settings, ...patch}}))
+  }
+
+  const addKeyword = (): void => {
+    const k = newKeyword.trim()
+    if (!k) return
+    if (s.settings.keywords.indexOf(k) !== -1) {
+      setNewKeyword("")
+      return
+    }
+    setNewKeyword("")
+    updateSettings({keywords: [...s.settings.keywords, k]})
+  }
+
+  const addApp = (): void => {
+    const a = newApp.trim()
+    if (!a) return
+    if (s.settings.apps.indexOf(a) !== -1) {
+      setNewApp("")
+      return
+    }
+    setNewApp("")
+    updateSettings({apps: [...s.settings.apps, a]})
+  }
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <h1>피클 G2 체크리스트</h1>
+        <div className="pills">
+          <button
+            type="button"
+            className={`pill ${s.visible ? "on" : "off"}`}
+            onClick={() => void run(mentra.request("setVisible", {visible: !s.visible}))}
+          >
+            {s.visible ? "안경 표시 중" : "안경 숨김"}
+          </button>
+          <span className="pill count">
+            {s.page + 1}/{pages}쪽 · ✓ {done}/{total}
+          </span>
+        </div>
+      </header>
+
+      {error ? <div className="error">오류: {error}</div> : null}
+
+      {/* ── 현재 목록 ─────────────────────────────────────────── */}
+      <section className="card">
+        <div className="card-head">
+          <h2>{s.title || "현재 목록"}</h2>
+          <span className="muted small">{s.sourceId && s.sourceId.indexOf("notif:") === 0 ? "알림에서 고정" : "붙여넣은 목록"}</span>
+        </div>
+
+        {total === 0 ? (
+          <p className="muted">목록이 비어 있어요. 아래에 붙여넣거나, 알림을 받으면 여기에 표시됩니다.</p>
+        ) : (
+          <>
+            <div className="items">
+              {items.map((it, idx) => {
+                const onPage = idx >= pageStart && idx < pageEnd
+                return (
+                  <div className={`item ${it.done ? "done" : ""} ${onPage ? "onpage" : ""}`} key={it.id}>
+                    <button
+                      type="button"
+                      className="item-main"
+                      onClick={() => void run(mentra.request("toggleItem", {id: it.id}))}
+                    >
+                      <span className="mark">{it.done ? "✓" : "□"}</span>
+                      <span className="text">{it.text}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="item-del"
+                      aria-label="이 항목 지우기"
+                      onClick={() => void run(mentra.request("removeItem", {id: it.id}))}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+
+            <div className="pager">
+              <button
+                type="button"
+                className="btn"
+                disabled={!canPrev}
+                onClick={() => void run(mentra.request("setPage", {page: s.page - 1}))}
+              >
+                ◀ 이전
+              </button>
+              <span className="pager-num">
+                {s.page + 1} / {pages}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={!canNext}
+                onClick={() => void run(mentra.request("setPage", {page: s.page + 1}))}
+              >
+                다음 ▶
+              </button>
+            </div>
+          </>
+        )}
+
+        <div className="actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void run(mentra.request("setVisible", {visible: !s.visible}))}
+          >
+            {s.visible ? "안경 화면 숨기기" : "안경에 다시 표시"}
+          </button>
+          <button type="button" className={`btn ${confirmClear ? "danger" : "ghost"}`} onClick={onClear}>
+            {confirmClear ? "정말 전체 지우기" : "전체 지우기"}
+          </button>
+        </div>
+      </section>
+
+      {/* ── 붙여넣기 ─────────────────────────────────────────── */}
+      <section className="card">
+        <h2>목록 붙여넣기</h2>
+        <input
+          className="input"
+          type="text"
+          placeholder="목록 이름 (예: 여성일, 권영학)"
+          value={pasteTitle}
+          onChange={(e) => setPasteTitle(e.target.value)}
+        />
+        <textarea
+          className="textarea"
+          rows={5}
+          placeholder={"한 줄에 하나씩 붙여넣으세요.\n예)\n0612 수정\n0231 낭종\n- 0455 감정"}
+          value={pasteText}
+          onChange={(e) => setPasteText(e.target.value)}
+        />
+        <div className="actions">
+          <button type="button" className="btn primary" onClick={submitPaste} disabled={!pasteText.trim()}>
+            안경에 띄우기
+          </button>
+        </div>
+        <p className="muted small">
+          한 줄이 한 항목이 됩니다. 줄 앞의 -, •, [ ], ☐ 같은 기호는 자동으로 정리되고, [x]·✓로
+          시작하는 줄은 완료로 들어갑니다.
+        </p>
+      </section>
+
+      {/* ── 최근 알림 ─────────────────────────────────────────── */}
+      <section className="card">
+        <div className="card-head">
+          <h2>최근 피클 알림</h2>
+          <span className="muted small">{s.notifications.length}개</span>
+        </div>
+        {s.notifications.length === 0 ? (
+          <p className="muted">
+            아직 받은 알림이 없어요. 피클 앱(또는 키워드) 알림이 오면 여기에 쌓이고, 자동 고정이 켜져 있으면
+            바로 안경에 표시됩니다.
+          </p>
+        ) : (
+          <div className="notifs">
+            {s.notifications.map((n) => (
+              <div className="notif" key={n.id}>
+                <div className="notif-top">
+                  <span className="app">{n.app || "알림"}</span>
+                  <span className="tag">{n.matchedBy === "app" ? "피클 앱" : "키워드"}</span>
+                  <span className="time">{formatTime(n.timestamp)}</span>
+                </div>
+                {n.title ? <div className="notif-title">{n.title}</div> : null}
+                {n.content ? <div className="notif-content">{n.content}</div> : null}
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="btn primary small-btn"
+                    disabled={n.items.length === 0}
+                    onClick={() => void run(mentra.request("pinNotification", {id: n.id}))}
+                  >
+                    안경에 고정{n.items.length ? ` (${n.items.length}줄)` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost small-btn"
+                    onClick={() => void run(mentra.request("deleteNotification", {id: n.id}))}
+                  >
+                    목록에서 지우기
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* ── 설정 ─────────────────────────────────────────────── */}
+      <section className="card">
+        <button type="button" className="section-toggle" onClick={() => setShowSettings((v) => !v)}>
+          <h2>알림 규칙 설정</h2>
+          <span className="muted">{showSettings ? "접기 ▲" : "펼치기 ▼"}</span>
+        </button>
+
+        {showSettings ? (
+          <div className="settings">
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={s.settings.listen}
+                onChange={(e) => updateSettings({listen: e.target.checked})}
+              />
+              <span>알림 읽어서 안경에 띄우기</span>
+            </label>
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={s.settings.autoPin}
+                onChange={(e) => updateSettings({autoPin: e.target.checked})}
+              />
+              <span>알림이 오면 바로 안경에 고정</span>
+            </label>
+
+            <div className="field">
+              <div className="field-label">피클로 볼 앱 이름</div>
+              <div className="chips">
+                {s.settings.apps.map((a) => (
+                  <span className="chip" key={a}>
+                    {a}
+                    <button
+                      type="button"
+                      aria-label={`${a} 빼기`}
+                      onClick={() => updateSettings({apps: s.settings.apps.filter((x) => x !== a)})}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div className="addrow">
+                <input
+                  className="input"
+                  type="text"
+                  placeholder="앱 이름 추가 (예: Pickle)"
+                  value={newApp}
+                  onChange={(e) => setNewApp(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addApp()
+                  }}
+                />
+                <button type="button" className="btn" onClick={addApp}>
+                  추가
+                </button>
+              </div>
+            </div>
+
+            <div className="field">
+              <div className="field-label">알림 문구에 이 말이 있으면 받기</div>
+              <div className="chips">
+                {s.settings.keywords.map((k) => (
+                  <span className="chip" key={k}>
+                    {k}
+                    <button
+                      type="button"
+                      aria-label={`${k} 빼기`}
+                      onClick={() => updateSettings({keywords: s.settings.keywords.filter((x) => x !== k)})}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div className="addrow">
+                <input
+                  className="input"
+                  type="text"
+                  placeholder="키워드 추가 (예: 낭종)"
+                  value={newKeyword}
+                  onChange={(e) => setNewKeyword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addKeyword()
+                  }}
+                />
+                <button type="button" className="btn" onClick={addKeyword}>
+                  추가
+                </button>
+              </div>
+              <p className="muted small">
+                지금은 <b>[</b> 하나만 있어도 알림이 걸립니다. 대괄호가 들어간 다른 앱 알림까지 받고 싶지
+                않으면 키워드에서 [ 를 빼세요.
+              </p>
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* ── 안경 조작 도움말 ─────────────────────────────────── */}
+      <section className="card help">
+        <h2>안경 조작법 (G2)</h2>
+        <ul>
+          <li>위로 스와이프 → 다음 페이지</li>
+          <li>아래로 스와이프 → 이전 페이지</li>
+          <li>한 번 탭 → 지금 페이지의 첫 미완료 항목 완료(✓)</li>
+          <li>두 번 탭 → 방금 완료한 항목 되돌리기</li>
+          <li>길게 누르기 → 안경 화면 표시 ↔ 숨김</li>
+          <li>세 번 탭 → 첫 페이지로</li>
+          <li>버튼이 있는 안경: 짧게 → 다음 페이지 / 길게 → 표시 전환</li>
+        </ul>
+        <p className="muted small">
+          안경 화면은 시간이 지나도 사라지지 않고, 다른 앱이 화면을 가져가면 2초 뒤 다시 띄웁니다.
+        </p>
+      </section>
+    </div>
+  )
+}
