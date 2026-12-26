@@ -1,0 +1,88 @@
+/**
+ * Typed channel registry — single source of truth for the names and payload
+ * shapes that flow between the background JSContext and the UI WebView of
+ * 피클 G2 실시간 번역.
+ */
+
+import type {Rpc} from "@mentra/miniapp/ui"
+
+/** What the glasses microphone is hearing: "auto" lets the cloud detect it. */
+export type SourceLang = "auto" | "en" | "ja" | "zh" | "es" | "ko"
+
+/** The language the glasses show. */
+export type TargetLang = "ko" | "en" | "ja" | "zh"
+
+export interface Settings {
+  sourceLang: SourceLang
+  targetLang: TargetLang
+  /** Put the source-language sentence above its translation (원문\n→ 번역). */
+  showOriginal: boolean
+  /** Paused: the translation subscription is torn down until resumed. */
+  paused: boolean
+}
+
+/** One finalized translation (one utterance). */
+export interface TranslationLine {
+  id: string
+  /** Source-language sentence; "" when the provider did not send it. */
+  original: string
+  /** Translated sentence. */
+  translated: string
+  /** Wire tags the cloud reported (e.g. "en-US"). */
+  sourceLanguage: string
+  targetLanguage: string
+  ts: number
+}
+
+export interface DisplayDiagnostics {
+  /** Host reported drawable display capabilities (session.capabilities.display). */
+  ready: boolean
+  width?: number
+  height?: number
+  canPosition?: boolean
+  maxTextElements?: number
+  /** Outcome of the last display.render() call ("cleared" = rendered an empty frame). */
+  status?: "displayed" | "blocked" | "cleared"
+  reason?: string
+  degraded?: boolean
+  dropped?: string[]
+  at?: number
+}
+
+export interface AppState {
+  settings: Settings
+  /** Finalized translations, oldest first (the newest is the last element). */
+  history: TranslationLine[]
+  /** Interim translation being streamed right now ("" when none). */
+  liveLine: string
+  /** Interim source text of the same utterance ("" when none). */
+  liveOriginal: string
+  /** One-line subscription status for the UI pill (e.g. "● 번역 중 · 자동 → 한국어"). */
+  subscription: string
+  /** Last event feedback (one line for the UI). */
+  lastEvent?: string
+  /** One-line human-readable glasses display status for the UI badge. */
+  displayDebug?: string
+  /** Structured detail behind displayDebug (capabilities + last render result). */
+  displayDiag?: DisplayDiagnostics
+  updatedAt: number
+}
+
+export interface Channels {
+  /** background → UI broadcast of the whole state. */
+  state: AppState
+
+  // UI → background RPC (each returns the new state)
+  getState: Rpc<Record<string, never>, AppState>
+  setSettings: Rpc<{settings: Settings}, AppState>
+  togglePause: Rpc<Record<string, never>, AppState>
+  toggleShowOriginal: Rpc<Record<string, never>, AppState>
+  clearHistory: Rpc<Record<string, never>, AppState>
+  /** Force a fresh display.render() (used by the status badge). */
+  rerender: Rpc<Record<string, never>, AppState>
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var mentra: import("@mentra/miniapp/ui").MentraTyped<Channels>
+}

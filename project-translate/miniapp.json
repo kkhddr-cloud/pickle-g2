@@ -1,0 +1,37 @@
+{
+  "$schema": "./node_modules/@mentra/miniapp-cli/schema/miniapp.schema.json",
+  "packageName": "io.github.kkhddr_cloud.pickle_translate",
+  "version": "1.0.0",
+  "name": "피클 G2 실시간 번역",
+  "description": "Even Realities G2 안경 마이크로 들리는 외국어를 실시간으로 번역해 안경 화면에 띄우고(출발어 자동 감지·도착어 선택·원문 함께 보기), 폰 앱에서 번역 기록을 확인하고 비우는 실시간 번역 미니앱",
+  "icon": "icon.png",
+  "type": "standard",
+  "minHostVersion": "3.5.0",
+  "entry": {
+    "background": "background/index.js",
+    "ui": "ui/index.html"
+  },
+  "permissions": [
+    {
+      "type": "MICROPHONE",
+      "description": "안경 마이크로 음성을 받아 실시간 번역합니다."
+    }
+  ],
+  "hardwareRequirements": [
+    {
+      "type": "DISPLAY",
+      "level": "REQUIRED",
+      "description": "번역 결과를 안경 화면에 표시합니다."
+    },
+    {
+      "type": "MICROPHONE",
+      "level": "OPTIONAL",
+      "description": "안경 마이크로 음성을 받아 번역합니다."
+    },
+    {
+      "type": "BUTTON",
+      "level": "OPTIONAL",
+      "description": "버튼이 있는 안경에서는 짧게=원문 함께 보기, 길게=일시정지/재개."
+    }
+  ]
+}
