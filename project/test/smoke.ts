@@ -2,9 +2,9 @@
  * Smoke test — drives the real background logic with the SDK's fake session
  * (no phone, no glasses).  Run: bun run test/smoke.ts
  *
- * v1.0.1: the glasses board is rendered as ONE text element (id "board")
- * instead of 7 separate elements, and the render result + display
- * capabilities are reported to the UI as AppState.displayDebug / displayDiag.
+ * v1.0.4: unified checklist + field dictation on ONE board (header + 6 body
+ * lines), auto-scroll (the newest dictated window is always on screen) and
+ * always-on voice (control commands, check/uncheck, dictation + auto-check).
  */
 
 import assert from "node:assert/strict"
@@ -36,8 +36,18 @@ function board(fake: Fake) {
   assert.equal(el.type, "text")
   assert.equal(el.id, "board")
   assert.deepEqual(el.box, {x: 8, y: 6, w: 560, h: 276}, "board box = canvas inset 8px / 6px")
-  assert.deepEqual(el.style, {breakMode: "word"})
+  assert.equal(el.style?.breakMode, "word")
+  assert.equal(el.style?.maxLines, 7, "header + 6 body lines = 7 maxLines")
   return {el, lines: el.text.split("\n")}
+}
+
+async function hear(fake: Fake, text: string, isFinal = true) {
+  fake.hear(text, isFinal)
+  await fake.settled(20)
+}
+
+async function stateOf(fake: Fake): Promise<AppState> {
+  return (await fake.request("getState", {})) as AppState
 }
 
 /** Simulate the host announcing glasses capabilities (fakeSession has no setter). */
@@ -53,12 +63,13 @@ async function main() {
   await startMiniapp(fake.session)
   await fake.settled(20)
 
-  // Initial state: empty list → clear frame.
+  // 0) Initial state: empty checklist + no notes → clear frame.
   assert.equal(renderCalls(fake).length, 1, "initial render")
   assert.deepEqual(renderCalls(fake)[0][0], [], "initial frame is empty")
 
-  let st = (await fake.request("getState", {})) as AppState
+  let st = await stateOf(fake)
   assert.equal(st.items.length, 0)
+  assert.equal(st.notes.length, 0)
   assert.ok(st.displayDebug, "displayDebug is always present")
   assert.match(st.displayDebug || "", /화면 정보 없음/, "no display capabilities yet → assumed size")
   assert.equal(st.displayDiag?.ready, false, "displayDiag.ready false until capabilities.display arrives")
@@ -68,12 +79,12 @@ async function main() {
   setCapabilities(fake, G2_CAPS)
   await fake.settled(20)
   assert.equal(renderCalls(fake).length, rendersBefore + 1, "capabilities event triggers re-render")
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.displayDiag?.ready, true)
   assert.equal(st.displayDiag?.width, 576)
   assert.equal(st.displayDiag?.height, 288)
   assert.equal(st.displayDiag?.canPosition, true)
-  assert.equal(st.displayDebug, "안경: 576×288 · cleared", "empty list → cleared frame")
+  assert.equal(st.displayDebug, "안경: 576×288 · cleared", "empty → cleared frame")
 
   // 1) Pickle notification → parsed and pinned (no durationMs), single board element.
   fake.emit(fake.session.phone.notifications.on, {
@@ -92,26 +103,24 @@ async function main() {
   let opts = last[1] as {durationMs?: number} | undefined
   assert.equal(opts && opts.durationMs, undefined, "no durationMs → pinned")
   let {lines} = board(fake)
-  assert.equal(lines.length, 5, "header + 4 items in one text element")
-  assert.match(lines[0] as string, /피클 체크리스트/, "generic title → default")
-  assert.match(lines[0] as string, /1\/1/, "page 1/1")
+  assert.equal(lines.length, 5, "header + 4 checklist items (no notes yet)")
+  assert.equal(lines[0], "✓ 0/4 · ✎ 0", "header: ✓완료/전체 · ✎메모수 (long default title omitted)")
   assert.equal(lines[1], "□ 여성일 체크리스트")
   assert.equal(lines[2], "□ 0612 수정")
   assert.equal(lines[4], "□ 0455 감정")
 
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.displayDebug, "안경: 576×288 · displayed")
-  assert.deepEqual(st.displayDiag?.dropped, undefined)
   assert.equal(st.displayDiag?.degraded, false)
 
-  // "ready" event also re-renders (covers hosts that announce ready late).
+  // "ready" event also re-renders.
   rendersBefore = renderCalls(fake).length
   fake.emitEvent("ready", undefined)
   await fake.settled(20)
   assert.equal(renderCalls(fake).length, rendersBefore + 1, "ready event re-renders")
 
   // 2) UI RPC: toggle an item, read state.
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.items.length, 4)
   assert.equal(st.notifications.length, 1)
   const target = st.items[2] as {id: string; text: string}
@@ -119,11 +128,12 @@ async function main() {
   assert.equal(st.items[2]?.done, true)
   lines = board(fake).lines
   assert.equal(lines[3], "✓ 0231 낭종", "glasses synced on check")
+  assert.match(lines[0] as string, /✓ 1\/4 · ✎ 0/)
 
   // 3) Single tap on glasses checks the next unchecked item on this page.
   fake.emit(fake.session.input.onTouch, {kind: "single_tap"})
   await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.items[0]?.done, true, "single tap checks first unchecked on page")
   assert.equal(st.items[2]?.done, true, "already checked stays")
   lines = board(fake).lines
@@ -133,28 +143,29 @@ async function main() {
   // Double tap undoes last.
   fake.emit(fake.session.input.onTouch, {kind: "double_tap"})
   await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.items[0]?.done, false, "double tap undo")
   assert.equal(board(fake).lines[1], "□ 여성일 체크리스트")
 
-  // 4) Long list → pagination; swipe_up goes to next page.
+  // 4) Long checklist only → pagination 6 per page; swipe_up goes to next page.
   const long = Array.from({length: 10}, (_, i) => `0${100 + i} 항목${i + 1}`).join("\n")
   st = (await fake.request("setText", {text: long, title: "여성일"})) as AppState
   assert.equal(st.items.length, 10)
-  assert.equal(st.pages, 2, "10 items / 6 per page = 2 pages")
+  assert.equal(st.pages, 2, "10 items / 6 per page = 2 pages (checklist only)")
   lines = board(fake).lines
   assert.equal(lines.length, 7, "header + 6 items on page 1")
-  assert.match(lines[0] as string, /여성일\s+1\/2/, "header title + page")
+  assert.equal(lines[0], "여성일 · ✓ 0/10 · ✎ 0", "header: short title · ✓완료/전체 · ✎메모수")
 
   fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
   await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.page, 1, "swipe_up → next page")
   lines = board(fake).lines
   assert.equal(lines.length, 5, "header + 4 items on page 2")
+  assert.equal(lines[4], "□ 0109 항목10")
 
-  // 4b) Voice commands through the glasses mic (session.transcription.on).
-  //     v1.0.2: "3745 완료" / "3745 취소" / "다음 페이지" …
+  // 4b) Always-on voice (no "기록 시작" / "기록 끝" switch): check commands,
+  //     dictation, auto-check and auto-scroll all in ONE unified flow.
   const voiceList = [
     "0612 수정",
     "0231 낭종",
@@ -168,125 +179,341 @@ async function main() {
   ].join("\n")
   st = (await fake.request("setText", {text: voiceList, title: "여성일"})) as AppState
   assert.equal(st.items.length, 9)
-  assert.equal(st.pages, 2)
+  assert.equal(st.pages, 2, "9 items / 6 per page (no notes yet)")
   assert.equal(st.page, 0)
+  assert.equal(st.notes.length, 0)
   assert.equal(st.settings.voiceControl, true, "voice control defaults on")
 
   // Interim (isFinal:false) transcripts are ignored.
-  fake.hear("0612 완료", false)
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  await hear(fake, "0612 완료", false)
+  st = await stateOf(fake)
   assert.equal(st.items[0]?.done, false, "interim result ignored")
+  assert.equal(st.notes.length, 0)
 
-  // "0612 완료" → check; glasses redraw with ✓ and lastVoice shows feedback.
-  rendersBefore = renderCalls(fake).length
-  fake.hear("0612 완료")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  // "0612 완료" → checks the item AND leaves the dictated line.
+  await hear(fake, "0612 완료")
+  st = await stateOf(fake)
   assert.equal(st.items[0]?.done, true, "voice 완료 checks the matching number")
   assert.equal(st.items[1]?.done, false, "other items untouched")
-  assert.ok(renderCalls(fake).length > rendersBefore, "voice command re-renders glasses")
-  assert.equal(board(fake).lines[1], "✓ 0612 수정")
+  assert.equal(st.notes.length, 1, "completion also recorded in notes")
+  assert.equal(st.notes[0]?.text, "0612 완료")
   assert.match(st.lastVoice || "", /0612 수정/, "lastVoice feedback reflects the command")
+  // Now both checklist and dictation share the board: 3 checklist + 3 notes.
+  assert.equal(st.pages, 3, "9 items / 3 per page when notes share the board")
+  lines = board(fake).lines
+  assert.equal(lines[0], "여성일 · ✓ 1/9 · ✎ 1")
+  assert.equal(lines[1], "✓ 0612 수정")
+  assert.equal(lines[2], "□ 0231 낭종")
+  assert.equal(lines[3], "□ 0455 감정")
+  assert.equal(lines[4], "✎ 0612 완료", "dictated line in the bottom area")
+  assert.equal(lines.length, 5)
 
-  // Spaced digits "3 7 4 5" and Korean digit names "영 이 삼 일" normalize.
-  fake.hear("3 7 4 5 완료")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.items[3]?.done, true, "\"3 7 4 5 완료\" → 3745")
+  // Spaced digits "3 7 4 5" and Korean digit names "영 이 삼 일 완료".
+  await hear(fake, "3 7 4 5 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[3]?.done, true, '"3 7 4 5 완료" → 3745')
+  assert.equal(st.notes[1]?.text, "3745 완료")
 
-  fake.hear("영 이 삼 일 완료")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  await hear(fake, "영 이 삼 일 완료")
+  st = await stateOf(fake)
   assert.equal(st.items[1]?.done, true, "Korean digit names → 0231")
+  assert.equal(st.notes[2]?.text, "0231 완료")
 
   // Several numbers in one sentence.
-  fake.hear("0455 3746 오케이")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  await hear(fake, "0455 3746 오케이")
+  st = await stateOf(fake)
   assert.equal(st.items[2]?.done, true, "multi-number 1")
   assert.equal(st.items[4]?.done, true, "multi-number 2")
+  assert.equal(st.notes.length, 4, "one note for the whole sentence")
+  assert.equal(st.notes[3]?.text, "0455 3746 오케이")
 
-  // "해제" unchecks; leading zeros may be dropped by STT ("231" ↔ 0231).
-  fake.hear("0612 해제")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  // "해제" / "취소" uncheck but are NEVER stored as notes.
+  await hear(fake, "0612 해제")
+  st = await stateOf(fake)
   assert.equal(st.items[0]?.done, false, "해제 unchecks")
+  assert.equal(st.notes.length, 4, "해제 not stored in notes")
+  await hear(fake, "231 취소")
+  st = await stateOf(fake)
+  assert.equal(st.items[1]?.done, false, '"231 취소" matches 0231')
+  assert.equal(st.notes.length, 4, "취소 not stored in notes")
 
-  fake.hear("231 취소")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.items[1]?.done, false, "\"231 취소\" matches 0231")
+  // A bare number is dictated AND auto-checks that checklist item.
+  await hear(fake, "3745")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 5, "bare number dictated")
+  assert.equal(st.notes[4]?.text, "3745")
+  assert.equal(st.items[3]?.done, true, "already done stays")
 
-  // A number with no check/undo keyword does nothing.
-  fake.hear("3745")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.items[3]?.done, true, "number without keyword changes nothing")
+  await hear(fake, "0111 1624")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 6)
+  assert.equal(st.notes[5]?.text, "0111 1624")
+  assert.equal(st.items[5]?.done, true, "number in a dictated line auto-checks the item")
 
-  // Item text (no number) matching: "여성일 마무리 완료".
-  fake.hear("여성일 마무리 완료")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  // Item text match with a completion word.
+  await hear(fake, "여성일 마무리 완료")
+  st = await stateOf(fake)
   assert.equal(st.items[8]?.done, true, "item text match checks it")
+  assert.equal(st.notes.length, 7)
+  assert.equal(st.notes[6]?.text, "여성일 마무리 완료")
 
-  // Page / screen voice commands.
-  fake.hear("다음 페이지")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.page, 1, "\"다음 페이지\" → next page")
-  assert.match(board(fake).lines[0] as string, /2\/2/, "glasses show page 2")
+  // "되돌리기" undoes the last check (not stored).
+  await hear(fake, "되돌리기")
+  st = await stateOf(fake)
+  assert.equal(st.items[8]?.done, false, '"되돌리기" undoes the last check')
+  assert.equal(st.notes.length, 7, "되돌리기 not stored")
 
-  fake.hear("이전 쪽")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.page, 0, "\"이전 쪽\" → previous page")
+  // "기록 시작" / "기록 끝" are absorbed (no mode switch, never stored).
+  await hear(fake, "기록 시작")
+  await hear(fake, "기록 끝")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 7, "mode words never stored")
+  assert.equal(st.items.length, 9, "mode words do not change the checklist")
 
-  // "되돌리기" undoes the last check (여성일 마무리).
-  fake.hear("되돌리기")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.items[8]?.done, false, "\"되돌리기\" undoes the last check")
+  // Page / screen commands, never stored.
+  await hear(fake, "다음 페이지")
+  st = await stateOf(fake)
+  assert.equal(st.page, 1, '"다음 페이지" → next checklist page')
+  assert.equal(st.notes.length, 7)
+  await hear(fake, "이전 쪽")
+  st = await stateOf(fake)
+  assert.equal(st.page, 0, '"이전 쪽" → previous checklist page')
 
-  fake.hear("화면 숨겨")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.visible, false, "\"화면 숨겨\" hides the display")
+  await hear(fake, "화면 숨겨")
+  st = await stateOf(fake)
+  assert.equal(st.visible, false, '"화면 숨겨" hides the display')
   assert.deepEqual(lastFrame(fake), [], "hidden → clear frame")
-
-  fake.hear("화면 켜")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.visible, true, "\"화면 켜\" shows again")
+  await hear(fake, "화면 켜")
+  st = await stateOf(fake)
+  assert.equal(st.visible, true, '"화면 켜" shows again')
   assert.equal(lastFrame(fake)[0]?.id, "board")
 
   // Voice control off → commands ignored; on again → works.
   st = (await fake.request("setSettings", {settings: {...st.settings, voiceControl: false}})) as AppState
   assert.equal(st.settings.voiceControl, false)
-  fake.hear("0111 완료")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.items[5]?.done, false, "voice off → ignored")
+  await hear(fake, "0222 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[6]?.done, false, "voice off → ignored")
+  assert.equal(st.notes.length, 7, "voice off → no note either")
 
   st = (await fake.request("setSettings", {settings: {...st.settings, voiceControl: true}})) as AppState
-  assert.equal(st.settings.voiceControl, true)
-  fake.hear("0111 완료")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.items[5]?.done, true, "voice on again → works")
+  await hear(fake, "0222 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[6]?.done, true, "voice on again → works")
+  assert.equal(st.notes.length, 8)
 
-  // 5) Long press hides the glasses; long press again shows.
+  // "3745 취소" unchecks and is not stored.
+  await hear(fake, "3745 취소")
+  st = await stateOf(fake)
+  assert.equal(st.items[3]?.done, false, "3745 취소 unchecks")
+  assert.equal(st.notes.length, 8, "3745 취소 not stored")
+
+  // "방금 삭제" drops the last note and is not stored.
+  await hear(fake, "방금 삭제")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 7, "방금 삭제 removes the last line")
+  assert.equal(st.notes.some((n) => n.text.indexOf("삭제") !== -1), false, "command not stored")
+  assert.match(st.lastVoice || "", /삭제/)
+
+  // Long press hides, long press again shows.
   fake.emit(fake.session.input.onTouch, {kind: "long_press"})
   await fake.settled(20)
   assert.deepEqual(lastFrame(fake), [], "hidden → clear frame")
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.displayDebug, "안경: 576×288 · cleared")
   fake.emit(fake.session.input.onTouch, {kind: "long_press"})
   await fake.settled(20)
-  assert.equal(lastFrame(fake).length, 1, "shown again")
-  assert.equal(lastFrame(fake)[0]?.id, "board")
+  assert.equal(lastFrame(fake)[0]?.id, "board", "shown again")
 
-  // 6) Keyword-matched notification from another app replaces and pins.
+  // 5) Auto-scroll, dictation only (checklist cleared).
+  st = (await fake.request("clearAll", {})) as AppState
+  assert.equal(st.items.length, 0)
+  st = (await fake.request("clearNotes", {})) as AppState
+  assert.equal(st.notes.length, 0)
+  assert.deepEqual(lastFrame(fake), [], "nothing left → clear frame")
+
+  assert.equal(normalizeDictation("3 7 4 5"), "3745", "spaced digits join")
+  assert.equal(normalizeDictation("삼칠사오"), "3745", "Korean digit run → digits")
+  assert.equal(normalizeDictation("구 일 공 사 3745"), "9104 3745", "Korean digits keep the next number separate")
+  assert.equal(normalizeDictation("1234 공태 피지"), "1234 공태 피지", "공태 · 피지 stay words")
+
+  const dictated = [
+    "9104 임신",
+    "4496 1646 sf",
+    "1234 공태 피지",
+    "9010 무발정",
+    "9020 임신",
+    "9030 공태",
+    "9040 피지",
+    "9050 수정",
+  ]
+  for (const line of dictated) await hear(fake, line)
+  st = await stateOf(fake)
+  assert.deepEqual(
+    st.notes.map((n) => n.text),
+    dictated,
+    "each field utterance is one note line (no mode switch needed)",
+  )
+  assert.ok((st.notes[0]?.ts || 0) > 0, "note carries a timestamp")
+  assert.equal(st.pages, 1, "checklist empty")
+  assert.equal(st.notesPages, 2, "8 notes / 6 per window = 2 windows")
+  assert.equal(st.notesPage, 0, "newest window is shown")
+  lines = board(fake).lines
+  assert.equal(lines.length, 7, "header + newest 6 dictated lines")
+  assert.equal(lines[0], "✎ 8 · 1/2")
+  assert.equal(lines[1], "1234 공태 피지", "oldest line of the newest window at the top")
+  assert.equal(lines[6], "9050 수정", "latest line at the bottom")
+
+  // 9th line → old lines scroll up, the new line is visible at the bottom.
+  await hear(fake, "9060 검진")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 9)
+  assert.equal(st.notesPage, 0)
+  lines = board(fake).lines
+  assert.equal(lines.length, 7)
+  assert.equal(lines[1], "9010 무발정", "auto-scroll: previous top line pushed off")
+  assert.equal(lines[5], "9050 수정")
+  assert.equal(lines[6], "9060 검진", "auto-scroll: new line visible at the bottom")
+
+  // Older window only on manual back-paging.
+  await hear(fake, "다음 페이지")
+  st = await stateOf(fake)
+  assert.equal(st.page, 0, "no checklist pages → pages the dictation")
+  assert.equal(st.notesPage, 1, "다음 페이지 → older dictation window")
+  assert.equal(st.notes.length, 9, "page command never stored")
+  lines = board(fake).lines
+  assert.equal(lines.length, 4, "header + 3 older lines")
+  assert.equal(lines[1], "9104 임신")
+  await hear(fake, "이전 페이지")
+  st = await stateOf(fake)
+  assert.equal(st.notesPage, 0, "이전 페이지 → newest window again")
+
+  // Swipes / triple tap on glasses (dictation only).
+  fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
+  await fake.settled(20)
+  st = await stateOf(fake)
+  assert.equal(st.notesPage, 1, "swipe_up → older dictation window")
+  fake.emit(fake.session.input.onTouch, {kind: "swipe_down"})
+  await fake.settled(20)
+  st = await stateOf(fake)
+  assert.equal(st.notesPage, 0)
+  fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
+  await fake.settled(20)
+  fake.emit(fake.session.input.onTouch, {kind: "triple_tap"})
+  await fake.settled(20)
+  st = await stateOf(fake)
+  assert.equal(st.notesPage, 0, "triple tap → newest window")
+
+  // A new line while viewing an older window snaps back to the newest one.
+  await hear(fake, "다음 페이지")
+  st = await stateOf(fake)
+  assert.equal(st.notesPage, 1)
+  await hear(fake, "9070 무발정")
+  st = await stateOf(fake)
+  assert.equal(st.notesPage, 0, "new note auto-scrolls to the newest window")
+  assert.equal(st.notes.length, 10)
+  lines = board(fake).lines
+  assert.equal(lines[6], "9070 무발정", "newest line visible at the bottom")
+  assert.equal(lines[1], "9020 임신", "window = last 6 notes")
+
+  // 6) Simultaneous display & action: checklist page (≤3) + newest notes (≤3).
+  st = (await fake.request("clearNotes", {})) as AppState
+  assert.equal(st.notes.length, 0)
+  const simList = ["0612 수정", "0231 낭종", "0455 감정", "3745 낭종", "3746 검진"].join("\n")
+  st = (await fake.request("setText", {text: simList, title: "여성일"})) as AppState
+  lines = board(fake).lines
+  assert.equal(lines.length, 6, "checklist only → header + 5 items (max 6)")
+  assert.equal(lines[0], "여성일 · ✓ 0/5 · ✎ 0")
+
+  // "3745 임신": dictated AND auto-checks 3745.
+  await hear(fake, "3745 임신")
+  st = await stateOf(fake)
+  assert.equal(st.items[3]?.done, true, "dictated number auto-checks the checklist item")
+  assert.equal(st.notes[0]?.text, "3745 임신")
+  assert.equal(st.pages, 2, "5 items / 3 per page when the board is shared")
+  lines = board(fake).lines
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 1")
+  assert.equal(lines[1], "□ 0612 수정", "checklist top area")
+  assert.equal(lines[3], "□ 0455 감정")
+  assert.equal(lines[4], "✎ 3745 임신", "dictation bottom area")
+  assert.equal(lines.length, 5)
+
+  await hear(fake, "4496 1646 sf")
+  await hear(fake, "9104 임신")
+  st = await stateOf(fake)
+  lines = board(fake).lines
+  assert.equal(lines.length, 7, "header + 3 checklist + 3 notes")
+  assert.equal(lines[4], "✎ 3745 임신")
+  assert.equal(lines[5], "✎ 4496 1646 sf")
+  assert.equal(lines[6], "✎ 9104 임신")
+
+  // 4 notes → the oldest of the 3-note window scrolls off.
+  await hear(fake, "1234 공태 피지")
+  st = await stateOf(fake)
+  assert.equal(st.notesPages, 2, "4 notes / 3 per window = 2 windows")
+  lines = board(fake).lines
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 4")
+  assert.equal(lines[4], "✎ 4496 1646 sf", "auto-scroll within the 3-line dictation area")
+  assert.equal(lines[6], "✎ 1234 공태 피지")
+
+  await hear(fake, "9070 무발정")
+  st = await stateOf(fake)
+  lines = board(fake).lines
+  assert.equal(lines.length, 7)
+  assert.equal(lines[4], "✎ 9104 임신")
+  assert.equal(lines[5], "✎ 1234 공태 피지")
+  assert.equal(lines[6], "✎ 9070 무발정", "latest dictated line always at the bottom")
+
+  // Swipe to checklist page 2 (items 4–5, 3 per page).
+  fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
+  await fake.settled(20)
+  st = await stateOf(fake)
+  assert.equal(st.page, 1)
+  lines = board(fake).lines
+  assert.equal(lines.length, 6, "header + 2 items + 3 notes")
+  assert.equal(lines[1], "✓ 3745 낭종")
+  assert.equal(lines[2], "□ 3746 검진")
+  assert.equal(lines[3], "✎ 9104 임신")
+
+  // "3746 완료" checks item 5 on the current page and records the line.
+  await hear(fake, "3746 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[4]?.done, true)
+  assert.equal(st.notes.length, 6)
+  assert.equal(st.notes[5]?.text, "3746 완료")
+  assert.equal(st.notesPage, 0)
+  lines = board(fake).lines
+  assert.equal(lines[2], "✓ 3746 검진")
+  assert.equal(lines[5], "✎ 3746 완료")
+
+  // "3745 취소" unchecks across pages and adds no note.
+  await hear(fake, "3745 취소")
+  st = await stateOf(fake)
+  assert.equal(st.items[3]?.done, false, "취소 works off the current page too")
+  assert.equal(st.notes.length, 6, "취소 not stored")
+
+  // "0455 완료" checks an item on page 1 from page 2, too.
+  await hear(fake, "0455 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[2]?.done, true)
+  assert.equal(st.notes.length, 7)
+
+  // Double tap undoes the last check (3745 from single tap below → etc.)
+  fake.emit(fake.session.input.onTouch, {kind: "triple_tap"})
+  await fake.settled(20)
+  st = await stateOf(fake)
+  assert.equal(st.page, 0, "triple tap → first checklist page")
+
+  // 7) Long lines are shortened so every line stays on one glasses row.
+  const longItem = "가나다라마바사아자차카타파하가나다라마바사아자차카타파하"
+  const truncList = [longItem, "0231 낭종", "0455 감정", "3745 낭종", "3746 검진", "0111 추가", "0222 추가"].join(
+    "\n",
+  )
+  st = (await fake.request("setText", {text: truncList, title: "긴목록"})) as AppState
+  lines = board(fake).lines
+  assert.equal(lines.length, 7, "7 lines max even with a long item")
+  assert.ok((lines[1] as string).endsWith("…"), "over-long item shortened with …")
+  assert.ok((lines[1] as string).length < longItem.length + 3, "shortened line stays one row")
+
+  // 8) Keyword-matched notification replaces and pins; non-match ignored.
   fake.emit(fake.session.phone.notifications.on, {
     notificationId: "n-2",
     app: "카카오톡",
@@ -297,7 +524,7 @@ async function main() {
     timestamp: Date.now(),
   })
   await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.title, "권영학")
   assert.equal(st.items.length, 2)
   assert.equal(st.items[0]?.done, true, "[x] parsed as done")
@@ -305,9 +532,10 @@ async function main() {
   assert.equal(st.page, 0)
   assert.equal(st.notifications.length, 2)
   lines = board(fake).lines
-  assert.equal(lines[0], "권영학  1/1  ✓ 1/2")
+  assert.equal(lines[0], "권영학 · ✓ 1/2 · ✎ 7")
   assert.equal(lines[1], "✓ 0412 감정")
   assert.equal(lines[2], "□ 0520 수정")
+  assert.equal(lines[3], "✎ 9070 무발정", "latest 3 notes still below the checklist")
 
   // Non-matching notification is ignored.
   fake.emit(fake.session.phone.notifications.on, {
@@ -320,10 +548,10 @@ async function main() {
     timestamp: Date.now(),
   })
   await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
+  st = await stateOf(fake)
   assert.equal(st.notifications.length, 2, "unmatched ignored")
 
-  // 7) Pin an older notification from the list; delete one; settings; clear.
+  // 9) Pin an older notification; delete one; settings; clear.
   st = (await fake.request("pinNotification", {id: "n-1"})) as AppState
   assert.equal(st.items.length, 4)
   assert.equal(st.sourceId, "notif:n-1")
@@ -335,8 +563,7 @@ async function main() {
   st = (await fake.request("deleteNotification", {id: "n-2"})) as AppState
   assert.equal(st.notifications.length, 1)
 
-  // 8) Render diagnostics: blocked / degraded / dropped reach the UI badge,
-  //    and the explicit "rerender" RPC forces a fresh render.
+  // 10) Render diagnostics: blocked / degraded → UI badge; rerender RPC.
   rendersBefore = renderCalls(fake).length
   fake.answer(fake.session.display.render, async () => ({status: "blocked", reason: "owned-by-other"}))
   st = (await fake.request("rerender", {})) as AppState
@@ -361,206 +588,24 @@ async function main() {
   st = (await fake.request("rerender", {})) as AppState
   assert.equal(st.displayDebug, "안경: 576×288 · displayed")
 
-  // The UI gets the same state (displayDebug included) over the "state" channel.
+  // UI gets the same state over the "state" channel.
   fake.open()
   await fake.settled(20)
   const pushed = fake.last("state") as AppState | undefined
   assert.ok(pushed, "state pushed to UI on open")
   assert.equal(pushed?.displayDebug, "안경: 576×288 · displayed")
 
-  st = (await fake.request("clearAll", {})) as AppState
-  assert.equal(st.items.length, 0)
-  assert.equal(st.visible, true)
-  assert.deepEqual(lastFrame(fake), [], "clearAll empties glasses")
-  assert.equal(st.displayDebug, "안경: 576×288 · cleared")
-
-  // 9) Persistence: state is in session.storage.
-  assert.ok(fake.storage.get("pickleG2.state.v1"), "state persisted")
-
-  // 10) v1.0.3 field dictation (현장 받아쓰기): mode switch, normalization,
-  //     live lines on the glasses, delete commands, paging, share/copy.
-  assert.equal(normalizeDictation("3 7 4 5"), "3745", "spaced digits join")
-  assert.equal(normalizeDictation("삼칠사오"), "3745", "Korean digit run → digits")
-  assert.equal(normalizeDictation("구 일 공 사 3745"), "9104 3745", "Korean digits keep the next number separate")
-  assert.equal(normalizeDictation("9104 임신"), "9104 임신", "임신 stays a word")
-  assert.equal(normalizeDictation("1234 공태 피지"), "1234 공태 피지", "공태 · 피지 stay words")
-  assert.equal(normalizeDictation("4496 1646 sf"), "4496 1646 sf")
-  assert.equal(normalizeDictation("0588 무발정 수정"), "0588 무발정 수정", "무발정 · 수정 stay words")
-
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.mode, "checklist", "default mode is checklist")
-  assert.equal(st.notes.length, 0)
-  assert.equal(st.notesPages, 1)
-
-  // "기록 시작" enters dictation — works even while the checklist is empty.
-  fake.hear("기록 시작")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.mode, "dictate", "\"기록 시작\" enters dictation")
-  assert.equal(st.visible, true)
-  lines = board(fake).lines
-  assert.equal(lines[0], "[현장 받아쓰기]  1/1  ✎ 0")
-  assert.match(lines[1] as string, /받아씁니다/, "listening hint while empty")
-
-  // Each final utterance becomes one line, shown on the glasses right away.
-  fake.hear("여성일 3745 1624")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 1)
-  assert.equal(st.notes[0]?.text, "여성일 3745 1624")
-  assert.ok((st.notes[0]?.ts || 0) > 0, "note carries a timestamp")
-  lines = board(fake).lines
-  assert.equal(lines[0], "[현장 받아쓰기]  1/1  ✎ 1")
-  assert.equal(lines[1], "여성일 3745 1624", "dictated line rendered on glasses")
-  assert.match(st.lastVoice || "", /여성일 3745 1624/, "lastVoice feedback")
-
-  // Interim transcripts are ignored in dictation too.
-  fake.hear("9999 임신", false)
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 1, "interim transcript not saved")
-
-  fake.hear("3 7 4 5")
-  await fake.settled(20)
-  fake.hear("삼칠사오")
-  await fake.settled(20)
-  fake.hear("4496 1646 sf")
-  await fake.settled(20)
-  fake.hear("9104 임신")
-  await fake.settled(20)
-  fake.hear("1234 공태 피지")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.deepEqual(
-    st.notes.map((n) => n.text),
-    ["여성일 3745 1624", "3745", "3745", "4496 1646 sf", "9104 임신", "1234 공태 피지"],
-    "dictation normalizes digits and keeps field words",
-  )
-  lines = board(fake).lines
-  assert.equal(lines.length, 7, "header + 6 dictated lines max")
-  assert.equal(lines[6], "1234 공태 피지", "latest line at the bottom")
-
-  // 7th line → 2 pages; the board stays on the newest page (last 6 lines).
-  fake.hear("구 일 공 사 임신")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 7)
-  assert.equal(st.notes[6]?.text, "9104 임신")
-  assert.equal(st.notesPages, 2, "7 notes / 6 per page = 2 pages")
-  assert.equal(st.notesPage, 0, "new note returns to the newest page")
-  lines = board(fake).lines
-  assert.equal(lines.length, 7)
-  assert.equal(lines[0], "[현장 받아쓰기]  1/2  ✎ 7")
-  assert.equal(lines[1], "3745", "newest page starts at the 2nd note")
-  assert.equal(lines[6], "9104 임신")
-
-  // Swipe up/down + voice page commands move through dictated pages.
-  fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notesPage, 1, "swipe_up → older notes page")
-  lines = board(fake).lines
-  assert.equal(lines.length, 2, "header + 1 older line")
-  assert.equal(lines[1], "여성일 3745 1624")
-  fake.emit(fake.session.input.onTouch, {kind: "swipe_down"})
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notesPage, 0)
-  fake.hear("다음 페이지")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notesPage, 1, "\"다음 페이지\" pages notes, not saved")
-  assert.equal(st.notes.length, 7)
-  fake.emit(fake.session.input.onTouch, {kind: "triple_tap"})
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notesPage, 0, "triple tap returns to newest notes page")
-  fake.hear("이전 페이지")
-  await fake.settled(20)
-  fake.hear("다음 페이지")
-  await fake.settled(20)
-  fake.hear("이전 페이지")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notesPage, 0)
-  assert.equal(st.notes.length, 7, "page commands never stored as notes")
-
-  // "방금 삭제" / "마지막 삭제" / "지워" delete the last line, never stored.
-  fake.hear("방금 삭제")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 6, "\"방금 삭제\" removes the last line")
-  assert.equal(st.notes.some((n) => n.text.indexOf("삭제") !== -1), false, "command not stored")
-  assert.match(st.lastVoice || "", /삭제/)
-  fake.hear("마지막 삭제")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 5, "\"마지막 삭제\" removes the last line")
-  fake.hear("지워")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 4, "\"지워\" removes the last line")
-  assert.equal(st.notes[3]?.text, "4496 1646 sf")
-
-  // Double tap on the glasses also deletes the last dictated line.
-  fake.emit(fake.session.input.onTouch, {kind: "double_tap"})
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.notes.length, 3, "double tap deletes the last line in dictation")
-  assert.equal(st.notes[2]?.text, "3745")
-  assert.equal(st.mode, "dictate", "still in dictation")
-
-  // Hide / show inside dictation.
-  fake.hear("화면 숨겨")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.visible, false)
-  assert.deepEqual(lastFrame(fake), [], "hidden → clear frame")
-  fake.emit(fake.session.input.onTouch, {kind: "long_press"})
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.visible, true, "long press shows the dictation board again")
-  assert.equal(lastFrame(fake)[0]?.id, "board")
-
-  // "기록 끝" returns to checklist; nothing from the command is saved.
-  fake.hear("기록 끝")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.mode, "checklist", "\"기록 끝\" returns to checklist")
-  assert.equal(st.notes.length, 3)
-  assert.equal(st.notes.some((n) => n.text.indexOf("기록") !== -1), false, "end command not stored")
-  assert.deepEqual(lastFrame(fake), [], "empty checklist → clear frame")
-
-  // "받아쓰기" / "메모 시작" enter too; "체크리스트" ends dictation.
-  fake.hear("받아쓰기")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.mode, "dictate", "\"받아쓰기\" enters dictation")
-  fake.hear("4567 임신")
-  await fake.settled(20)
-  fake.hear("체크리스트")
-  await fake.settled(20)
-  st = (await fake.request("getState", {})) as AppState
-  assert.equal(st.mode, "checklist", "\"체크리스트\" → checklist mode")
-  assert.equal(st.notes.length, 4)
-  assert.equal(st.notes[3]?.text, "4567 임신")
-
-  // UI RPC for the dictation tab: tab switch, edit, copy, share, delete, clear.
-  st = (await fake.request("setMode", {mode: "dictate"})) as AppState
-  assert.equal(st.mode, "dictate")
-  assert.equal(st.visible, true)
+  // 11) Dictation UI RPC: edit, copy, share, delete, paging, clear.
   const note0 = st.notes[0] as {id: string; text: string}
   st = (await fake.request("updateNote", {id: note0.id, text: "  여성일 3745  1624 "})) as AppState
   assert.equal(st.notes[0]?.text, "여성일 3745 1624", "edit trims/collapses spaces")
 
-  // 전체 복사 → host clipboard, one line per note.
   const copied = (await fake.request("copyNotes", {})) as {ok: boolean; error?: string}
   assert.equal(copied.ok, true, "copyNotes ok")
   const clipCall = fake.calls.filter((c) => c.api === "system.copyToClipboard").pop()
   assert.ok(clipCall, "system.copyToClipboard called")
   assert.equal(clipCall?.args[0], st.notes.map((n) => n.text).join("\n"), "clipboard text = notes joined by newline")
 
-  // 피클로 공유 → OS share sheet text.
   const shared = (await fake.request("shareNotes", {title: "현장 받아쓰기"})) as {ok: boolean; error?: string}
   assert.equal(shared.ok, true, "shareNotes ok")
   const shareCall = fake.calls.filter((c) => c.api === "system.share").pop()
@@ -570,31 +615,34 @@ async function main() {
     title: "현장 받아쓰기",
   })
 
-  // ✕ remove, 모두 비우기, and back to the checklist tab.
+  const beforeRemove = st.notes.length
   const note1 = st.notes[1] as {id: string}
   st = (await fake.request("removeNote", {id: note1.id})) as AppState
-  assert.equal(st.notes.length, 3)
+  assert.equal(st.notes.length, beforeRemove - 1)
   st = (await fake.request("setNotesPage", {page: 5})) as AppState
-  assert.equal(st.notesPage, 0, "setNotesPage clamps to the last page")
-  st = (await fake.request("clearNotes", {})) as AppState
-  assert.equal(st.notes.length, 0)
-  lines = board(fake).lines
-  assert.equal(lines[0], "[현장 받아쓰기]  1/1  ✎ 0")
-  // empty dictation shows the header + hint again
-  st = (await fake.request("setMode", {mode: "checklist"})) as AppState
-  assert.equal(st.mode, "checklist")
+  assert.equal(st.notesPage, st.notesPages - 1, "setNotesPage clamps to the last window")
+  st = (await fake.request("setNotesPage", {page: 0})) as AppState
+  assert.equal(st.notesPage, 0)
 
-  // Mode + notes are persisted in the same storage record.
+  // Clearing the checklist keeps the dictated lines on the glasses.
+  st = (await fake.request("clearAll", {})) as AppState
+  assert.equal(st.items.length, 0)
+  assert.equal(st.notes.length, beforeRemove - 1)
+  lines = board(fake).lines
+  assert.equal(lines[0], `✎ ${beforeRemove - 1}`)
+  assert.equal(lines[lines.length - 1], "0455 완료", "notes-only board keeps showing the newest lines")
+
+  // Persistence: state is in session.storage (no mode field any more).
   const saved = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
-  assert.equal(saved.mode, "checklist")
   assert.ok(Array.isArray(saved.notes), "notes saved in storage")
+  assert.equal((saved as unknown as {mode?: string}).mode, undefined, "mode removed in v1.0.4")
 
   console.log(
     "smoke test OK —",
     renderCalls(fake).length,
     "renders,",
     fake.storage.size,
-    "storage keys, board = 1 text element",
+    "storage keys, unified board = 1 text element (auto-scroll + simultaneous)",
   )
 }
 

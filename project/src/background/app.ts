@@ -16,12 +16,13 @@
 import type {PhoneNotificationData, RenderElement, RenderResult, TranscriptionData, TypedMiniappSession} from "@mentra/miniapp/background"
 import type {AppState, Channels, ChecklistItem, DictationNote, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
-import {isDictateStart, matchDictationCommand, normalizeDictation, parseVoice} from "../shared/voice"
+import {findItemIndexesByNumber, matchDictationCommand, normalizeDictation, parseVoice} from "../shared/voice"
 
 const STORAGE_KEY = "pickleG2.state.v1"
 const MAX_NOTIFICATIONS = 30
 const MAX_NOTES = 200
-const DICTATE_HEADER = "[현장 받아쓰기]"
+/** One glasses text line fits about this many em (Korean glyph = 1em, ASCII ≈ 0.55em). */
+const LINE_MAX_EM = 20
 
 const DEFAULT_SETTINGS: Settings = {
   keywords: ["[", "수정", "권영학", "여성일", "체크"],
@@ -47,7 +48,6 @@ function freshState(): AppState {
     items: [],
     page: 0,
     visible: true,
-    mode: "checklist",
     notes: [],
     notesPage: 0,
     notesPages: 1,
@@ -93,7 +93,7 @@ function newId(prefix = ""): string {
 function cloneState(): AppState {
   const snap = JSON.parse(JSON.stringify(state)) as AppState
   snap.pages = pageCount()
-  snap.pageSize = pageSize
+  snap.pageSize = checklistCap()
   snap.notesPages = notesPageCount()
   return snap
 }
@@ -181,8 +181,28 @@ function recordDisplayResult(result: RenderResult | null, cleared: boolean, erro
   state.displayDebug = describeDisplay()
 }
 
+// Unified board layout (v1.0.4): one header line + `pageSize` body lines.
+//  - both checklist and dictation: 3 checklist lines + 3 newest dictation lines
+//  - checklist only: 6 checklist lines
+//  - dictation only: 6 newest dictation lines (auto-scroll: the newest window)
+function bothShown(): boolean {
+  return state.items.length > 0 && state.notes.length > 0
+}
+
+/** Checklist items per page on the glasses (halved when dictation shares the board). */
+function checklistCap(): number {
+  if (!bothShown()) return pageSize
+  return Math.max(1, Math.floor(pageSize / 2))
+}
+
+/** Dictated lines per window on the glasses (halved when the checklist shares the board). */
+function notesCap(): number {
+  if (!bothShown()) return pageSize
+  return Math.max(1, pageSize - Math.floor(pageSize / 2))
+}
+
 function pageCount(): number {
-  return Math.max(1, Math.ceil(state.items.length / pageSize))
+  return Math.max(1, Math.ceil(state.items.length / checklistCap()))
 }
 
 function clampPage(): void {
@@ -192,13 +212,56 @@ function clampPage(): void {
 }
 
 function notesPageCount(): number {
-  return Math.max(1, Math.ceil(state.notes.length / pageSize))
+  return Math.max(1, Math.ceil(state.notes.length / notesCap()))
 }
 
 function clampNotesPage(): void {
   const pages = notesPageCount()
   if (state.notesPage > pages - 1) state.notesPage = pages - 1
   if (state.notesPage < 0) state.notesPage = 0
+}
+
+/** Current checklist page slice (max `checklistCap()` items). */
+function checklistWindow(): ChecklistItem[] {
+  const cap = checklistCap()
+  const start = state.page * cap
+  return state.items.slice(start, start + cap)
+}
+
+/**
+ * Dictated lines for the current window, oldest → newest. notesPage 0 is
+ * ALWAYS the newest window (`slice(-cap)`): a new line pushes old ones up and
+ * stays visible at the bottom line (auto-scroll). Older windows are only for
+ * manual back-paging.
+ */
+function notesWindow(): DictationNote[] {
+  const cap = notesCap()
+  const end = Math.max(0, state.notes.length - state.notesPage * cap)
+  const start = Math.max(0, end - cap)
+  return state.notes.slice(start, end)
+}
+
+function charEm(ch: string): number {
+  return ch.charCodeAt(0) < 0x80 ? 0.55 : 1
+}
+
+function emWidth(text: string): number {
+  let em = 0
+  for (const ch of text) em += charEm(ch)
+  return em
+}
+
+/** Keep one logical line on one glasses row: shorten with … past LINE_MAX_EM. */
+function fitLine(text: string): string {
+  let em = 0
+  let out = ""
+  for (const ch of text) {
+    const w = charEm(ch)
+    if (em + w > LINE_MAX_EM - 1) return `${out}…`
+    em += w
+    out += ch
+  }
+  return out
 }
 
 function scheduleRetry(): void {
@@ -219,12 +282,13 @@ function cancelScheduledRetry(): void {
 }
 
 /**
- * Draw the current page as ONE text element (id "board"): header line, a
- * line break, then the items. Splitting the board into many positioned
- * elements (header + item-N) can hit the host's element budget or degrade
- * on devices that do not position elements the same way; a single text wall
- * wraps host-side inside one box. No durationMs is passed, so the frame is
- * pinned until we render again or clear with render([]).
+ * Draw the unified board as ONE text element (id "board"): a header line
+ * (`✓완료/전체 · ✎메모수`) and up to `pageSize` body lines:
+ *   - checklist + dictation: checklist page (≤3) + newest dictation (≤3)
+ *   - checklist only: checklist page (≤6)
+ *   - dictation only: newest dictated lines (≤6, auto-scroll)
+ * Splitting the board into many positioned elements can hit the host's
+ * element budget; a single text wall in one box stays pinned (no durationMs).
  */
 async function renderGlasses(notifyUi = true): Promise<void> {
   const s = session
@@ -232,11 +296,9 @@ async function renderGlasses(notifyUi = true): Promise<void> {
 
   updateLayout(s)
 
-  const dictate = state.mode === "dictate"
-  // Checklist with no items has nothing to pin; dictation always shows its
-  // header (and a listening hint) so the wearer sees that it is recording.
-  const nothingToShow = dictate ? !state.visible : !state.visible || state.items.length === 0
-  if (nothingToShow) {
+  const hasItems = state.items.length > 0
+  const hasNotes = state.notes.length > 0
+  if (!state.visible || (!hasItems && !hasNotes)) {
     try {
       const result = await s.display.render([])
       recordDisplayResult(result, true)
@@ -254,39 +316,49 @@ async function renderGlasses(notifyUi = true): Promise<void> {
     return
   }
 
-  let lines: string[]
-  if (dictate) {
-    clampNotesPage()
-    const pages = notesPageCount()
-    // notesPage 0 = the newest chunk, shown oldest → newest (the last line is
-    // what was just dictated).
-    const end = Math.max(0, state.notes.length - state.notesPage * pageSize)
-    const start = Math.max(0, end - pageSize)
-    const slice = state.notes.slice(start, end)
-    lines = [`${DICTATE_HEADER}  ${state.notesPage + 1}/${pages}  ✎ ${state.notes.length}`]
-    if (slice.length === 0) lines.push("안경 보고 말하면 여기에 받아씁니다")
-    for (const note of slice) lines.push(note.text)
-  } else {
-    clampPage()
-    const pages = pageCount()
-    const start = state.page * pageSize
-    const slice = state.items.slice(start, start + pageSize)
-    let done = 0
-    for (const it of state.items) if (it.done) done += 1
+  clampPage()
+  clampNotesPage()
+  const nPages = notesPageCount()
+  let done = 0
+  for (const it of state.items) if (it.done) done += 1
 
-    const title = state.title.trim() || "체크리스트"
-    lines = [`${title}  ${state.page + 1}/${pages}  ✓ ${done}/${state.items.length}`]
-    for (const item of slice) {
-      lines.push(`${item.done ? "✓" : "□"} ${item.text}`)
+  const title = state.title.trim()
+  // Header (`✓완료/전체 · ✎메모수`) stays short enough to fit one row: the
+  // title is only prefixed when it fits, and a notes-page suffix only when
+  // it fits on the same line.
+  const HEADER_EM = 16
+  let header: string
+  if (!hasItems) {
+    header = `✎ ${state.notes.length}`
+    if (nPages > 1) header += ` · ${state.notesPage + 1}/${nPages}`
+  } else {
+    const counts = `✓ ${done}/${state.items.length} · ✎ ${state.notes.length}`
+    const withTitle = title ? `${title} · ${counts}` : counts
+    header = title && emWidth(withTitle) <= HEADER_EM ? withTitle : counts
+    if (nPages > 1) {
+      const suffix = ` · ✎${state.notesPage + 1}/${nPages}`
+      if (emWidth(header + suffix) <= HEADER_EM) header += suffix
     }
   }
+
+  const lines: string[] = [fitLine(header)]
+  if (hasItems && hasNotes) {
+    for (const item of checklistWindow()) lines.push(fitLine(`${item.done ? "✓" : "□"} ${item.text}`))
+    for (const note of notesWindow()) lines.push(fitLine(`✎ ${note.text}`))
+  } else if (hasItems) {
+    for (const item of checklistWindow()) lines.push(fitLine(`${item.done ? "✓" : "□"} ${item.text}`))
+  } else {
+    for (const note of notesWindow()) lines.push(fitLine(note.text))
+  }
+  const maxLines = pageSize + 1
+  if (lines.length > maxLines) lines.length = maxLines
 
   const board: RenderElement = {
     type: "text",
     id: BOARD_ID,
     box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
     text: lines.join("\n"),
-    style: {breakMode: "word"},
+    style: {breakMode: "word", overflow: "ellipsis", maxLines},
   }
 
   try {
@@ -424,7 +496,6 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       items,
       page: typeof parsed.page === "number" && parsed.page >= 0 ? Math.floor(parsed.page) : 0,
       visible: parsed.visible !== false,
-      mode: parsed.mode === "dictate" ? "dictate" : "checklist",
       notes,
       notesPage: typeof parsed.notesPage === "number" && parsed.notesPage >= 0 ? Math.floor(parsed.notesPage) : 0,
       notesPages: 1,
@@ -472,22 +543,43 @@ function setItemsFromParsed(
 }
 
 function pageRange(): {start: number; end: number} {
-  const start = state.page * pageSize
-  return {start, end: Math.min(state.items.length, start + pageSize)}
+  const cap = checklistCap()
+  const start = state.page * cap
+  return {start, end: Math.min(state.items.length, start + cap)}
+}
+
+/**
+ * "다음 페이지" / "이전 페이지": move the checklist page when the list has
+ * several pages; otherwise step back / forward through older dictation
+ * windows (notesPage 0 is always the newest window).
+ */
+function stepPages(direction: "next" | "prev"): {changed: boolean; label: string} {
+  const pages = pageCount()
+  if (pages > 1) {
+    const prev = state.page
+    state.page = direction === "next" ? (state.page + 1) % pages : (state.page - 1 + pages) % pages
+    if (state.page !== prev) {
+      return {changed: true, label: `${direction === "next" ? "다음" : "이전"} 페이지 ${state.page + 1}/${pages}`}
+    }
+  }
+  const nPages = notesPageCount()
+  if (nPages > 1) {
+    const prev = state.notesPage
+    if (direction === "next" && state.notesPage < nPages - 1) state.notesPage += 1
+    else if (direction === "prev" && state.notesPage > 0) state.notesPage -= 1
+    if (state.notesPage !== prev) {
+      return {changed: true, label: `받아쓰기 ${state.notesPage + 1}/${nPages}쪽`}
+    }
+  }
+  return {changed: false, label: ""}
 }
 
 function nextPage(): void {
-  const pages = pageCount()
-  if (pages <= 1) return
-  state.page = (state.page + 1) % pages
-  void sync()
+  if (stepPages("next").changed) void sync()
 }
 
 function prevPage(): void {
-  const pages = pageCount()
-  if (pages <= 1) return
-  state.page = (state.page - 1 + pages) % pages
-  void sync()
+  if (stepPages("prev").changed) void sync()
 }
 
 function checkNextOnPage(): void {
@@ -531,27 +623,13 @@ function appendNote(text: string): DictationNote | null {
   const note: DictationNote = {id: newId("d"), text: t, ts: Date.now()}
   state.notes.push(note)
   if (state.notes.length > MAX_NOTES) state.notes = state.notes.slice(state.notes.length - MAX_NOTES)
+  // Auto-scroll: every new line snaps the glasses back to the newest window.
   state.notesPage = 0
   return note
 }
 
 function notesPlainText(): string {
   return state.notes.map((n) => n.text).join("\n")
-}
-
-function nextNotesPage(): boolean {
-  const pages = notesPageCount()
-  if (pages <= 1 || state.notesPage >= pages - 1) return false
-  state.notesPage += 1
-  void sync()
-  return true
-}
-
-function prevNotesPage(): boolean {
-  if (state.notesPage <= 0) return false
-  state.notesPage -= 1
-  void sync()
-  return true
 }
 
 function deleteLastNote(): boolean {
@@ -561,20 +639,6 @@ function deleteLastNote(): boolean {
   state.lastVoice = `방금 받아쓰기 삭제: ${shortLabel(removed.text)}`
   void sync()
   return true
-}
-
-function enterDictate(): void {
-  state.mode = "dictate"
-  state.visible = true
-  state.notesPage = 0
-  retryCount = 0
-  state.lastVoice = '현장 받아쓰기 시작 — 말하면 받아씁니다 ("기록 끝"으로 복귀)'
-}
-
-async function exitDictate(): Promise<void> {
-  state.mode = "checklist"
-  state.lastVoice = "체크리스트 모드로 복귀"
-  await sync()
 }
 
 // ---------------------------------------------------------------------------
@@ -588,43 +652,49 @@ function shortLabel(text: string): string {
   return t.length > 14 ? `${t.slice(0, 14)}…` : t
 }
 
-async function handleDictationUtterance(spoken: string): Promise<void> {
+/**
+ * One final utterance → control command, checklist check/uncheck, or
+ * dictated line. Unified (v1.0.4): no "기록 시작 / 기록 끝" switch — the
+ * glasses mic always hears both checklist commands and field dictation.
+ */
+async function handleTranscription(data: TranscriptionData): Promise<void> {
+  await stateReady
+  if (!data || data.isFinal === false) return
+  if (!state.settings.voiceControl) return
+  const spoken = (data.text || "").trim()
+  if (!spoken) return
+
+  const res = parseVoice(spoken, state.items)
   const cmd = matchDictationCommand(spoken)
 
-  if (cmd === "endDictate") {
-    await exitDictate()
+  // ── 1) Control commands — never stored as notes ──────────────────────
+  if (res.action === "nextPage" || res.action === "prevPage") {
+    const r = stepPages(res.action === "nextPage" ? "next" : "prev")
+    state.lastVoice = r.changed ? r.label : "이동할 페이지 없음"
+    await sync(r.changed)
     return
   }
-  if (cmd === "startDictate") {
-    state.lastVoice = "현장 받아쓰기 중 — 말하면 받아씁니다"
-    await sync(false)
+  if (res.action === "undoLast") {
+    const last = state.lastChecked
+    const it = last ? state.items.find((x) => x.id === last.id) : undefined
+    if (it && it.done) {
+      it.done = false
+      state.lastChecked = null
+      state.lastVoice = `방금 체크 되돌리기: ${shortLabel(it.text)}`
+      await sync()
+    } else {
+      state.lastVoice = "되돌릴 체크 없음"
+      await sync(false)
+    }
     return
   }
-  if (cmd === "hide") {
-    const changed = state.visible
-    state.visible = false
-    state.lastVoice = "화면 숨김"
+  if (res.action === "hide" || res.action === "show") {
+    const wantShow = res.action === "show"
+    const changed = state.visible !== wantShow
+    state.visible = wantShow
+    if (wantShow) retryCount = 0
+    state.lastVoice = wantShow ? "화면 표시" : "화면 숨김"
     await sync(changed)
-    return
-  }
-  if (cmd === "show") {
-    const changed = !state.visible
-    state.visible = true
-    if (changed) retryCount = 0
-    state.lastVoice = "화면 표시"
-    await sync(changed)
-    return
-  }
-  if (cmd === "nextPage" || cmd === "prevPage") {
-    const pages = notesPageCount()
-    const prev = state.notesPage
-    if (cmd === "nextPage" && pages > 1 && state.notesPage < pages - 1) state.notesPage += 1
-    else if (cmd === "prevPage" && state.notesPage > 0) state.notesPage -= 1
-    state.lastVoice =
-      state.notesPage !== prev
-        ? `${cmd === "nextPage" ? "다음" : "이전"} 페이지 ${state.notesPage + 1}/${pages}`
-        : `받아쓰기 ${state.notesPage + 1}/${pages}`
-    await sync(state.notesPage !== prev)
     return
   }
   if (cmd === "deleteLast") {
@@ -634,42 +704,16 @@ async function handleDictationUtterance(spoken: string): Promise<void> {
     }
     return
   }
-
-  // Plain dictation: normalize digit runs and keep the line on the glasses.
-  const text = normalizeDictation(spoken)
-  if (!text) return
-  const note = appendNote(text)
-  if (!note) return
-  state.lastVoice = `받아쓰기: ${shortLabel(note.text)}`
-  await sync()
-}
-
-async function handleTranscription(data: TranscriptionData): Promise<void> {
-  await stateReady
-  if (!data || data.isFinal === false) return
-  if (!state.settings.voiceControl) return
-  const spoken = (data.text || "").trim()
-  if (!spoken) return
-
-  // Mode switches must work even while the checklist is empty.
-  if (state.mode === "dictate") {
-    await handleDictationUtterance(spoken)
-    return
-  }
-  if (isDictateStart(spoken)) {
-    enterDictate()
-    await sync()
+  if (cmd === "startDictate" || cmd === "endDictate") {
+    // Unified screen: no mode to switch — everything is always heard.
+    state.lastVoice = "통합 모드 — 그냥 말하면 받아씁니다"
+    await sync(false)
     return
   }
 
-  if (state.items.length === 0) return
-
-  const res = parseVoice(spoken, state.items)
-  const parts: string[] = []
-  let changed = false
-
-  if (res.itemIndexes.length > 0 && res.intent) {
-    const want = res.intent === "done"
+  // ── 2) Checklist check / uncheck ─────────────────────────────────────
+  const want = res.intent === "done" ? true : res.intent === "undo" ? false : null
+  if (want !== null && res.itemIndexes.length > 0) {
     const labels: string[] = []
     let toggled = 0
     for (const idx of res.itemIndexes) {
@@ -679,55 +723,53 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
       if (it.done !== want) {
         it.done = want
         toggled += 1
-        changed = true
       }
       if (want) state.lastChecked = {id: it.id, at: Date.now()}
       else if (state.lastChecked && state.lastChecked.id === it.id) state.lastChecked = null
     }
+    const parts: string[] = []
     if (labels.length > 0) {
       if (toggled === 0 && want) parts.push(`${labels.join(", ")} 이미 ✓`)
       else parts.push(`${labels.join(", ")} ${want ? "✓" : "□"}`)
     }
+    if (want) {
+      // Completion also leaves the line in the dictated record.
+      const text = normalizeDictation(spoken)
+      const note = text ? appendNote(text) : null
+      if (note) parts.push(`✎ ${shortLabel(note.text)}`)
+    }
+    // "취소/해제": uncheck only — never stored as a note.
+    state.lastVoice = parts.join(" · ").slice(0, 120)
+    await sync()
+    return
   }
 
-  if (res.action === "nextPage" || res.action === "prevPage") {
-    const pages = pageCount()
-    if (pages > 1) {
-      const prev = state.page
-      if (res.action === "nextPage") state.page = (state.page + 1) % pages
-      else state.page = (state.page - 1 + pages) % pages
-      if (state.page !== prev) {
-        changed = true
-        parts.push(`${res.action === "nextPage" ? "다음" : "이전"} 페이지 ${state.page + 1}/${pages}`)
-      }
-    }
-  } else if (res.action === "hide") {
-    if (state.visible) {
-      state.visible = false
-      changed = true
-    }
-    parts.push("화면 숨김")
-  } else if (res.action === "show") {
-    if (!state.visible) {
-      state.visible = true
-      retryCount = 0
-      changed = true
-    }
-    parts.push("화면 표시")
-  } else if (res.action === "undoLast") {
-    const last = state.lastChecked
-    const it = last ? state.items.find((x) => x.id === last.id) : undefined
-    if (it && it.done) {
-      it.done = false
-      state.lastChecked = null
-      changed = true
-      parts.push(`방금 체크 되돌리기: ${shortLabel(it.text)}`)
-    }
+  // Undo intent with no matching item is still a command — don't store it.
+  if (want === false) {
+    state.lastVoice = "해제할 항목 없음"
+    await sync(false)
+    return
   }
 
-  if (parts.length === 0) return
+  // ── 3) Field dictation (+ auto-check a checklist number in the line) ─
+  const text = normalizeDictation(spoken)
+  if (!text) return
+  const note = appendNote(text)
+  if (!note) return
+
+  const autoLabels: string[] = []
+  for (const idx of findItemIndexesByNumber(res.numbers, state.items)) {
+    const it = state.items[idx] as ChecklistItem | undefined
+    if (it && !it.done) {
+      it.done = true
+      state.lastChecked = {id: it.id, at: Date.now()}
+      autoLabels.push(shortLabel(it.text))
+    }
+  }
+  const parts: string[] = [`받아쓰기: ${shortLabel(note.text)}`]
+  if (autoLabels.length > 0) parts.push(`✓ ${autoLabels.join(", ")}`)
   state.lastVoice = parts.join(" · ").slice(0, 120)
-  await sync(changed)
+  await sync()
 }
 
 /** Subscribe to the glasses mic only while voice control is on. */
@@ -925,17 +967,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     return sync()
   })
 
-  // ── Field dictation (현장 받아쓰기) — v1.0.3 ─────────────────────────────
-  s.ui.handle("setMode", async ({mode}) => {
-    await stateReady
-    const next = mode === "dictate" ? "dictate" : "checklist"
-    if (state.mode !== next) {
-      if (next === "dictate") enterDictate()
-      else state.mode = "checklist"
-    }
-    return sync()
-  })
-
+  // ── Field dictation (현장 받아쓰기) — always on, together with the checklist ─
   s.ui.handle("updateNote", async ({id, text}) => {
     await stateReady
     const note = state.notes.find((n) => n.id === id)
@@ -1005,40 +1037,24 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // Register UI handlers before any await, as the SDK advises.
   registerUi(s)
 
-  // Glasses input: touch gestures and (optional) button.
+  // Glasses input: touch gestures and (optional) button (unified board).
   s.input.onTouch((touch) => {
     const kind = touch && typeof touch.kind === "string" ? touch.kind : ""
-    if (state.mode === "dictate") {
-      // Field dictation: swipes page through notes, double tap deletes the
-      // last dictated line, long press toggles the display.
-      if (kind === "swipe_up") nextNotesPage()
-      else if (kind === "swipe_down") prevNotesPage()
-      else if (kind === "double_tap") deleteLastNote()
-      else if (kind === "long_press") toggleVisible()
-      else if (kind === "triple_tap") {
-        if (state.notesPage !== 0) {
-          state.notesPage = 0
-          void sync()
-        }
-      }
-      return
-    }
     if (kind === "swipe_up") nextPage()
     else if (kind === "swipe_down") prevPage()
     else if (kind === "single_tap") checkNextOnPage()
     else if (kind === "double_tap") undoLastCheck()
     else if (kind === "long_press") toggleVisible()
     else if (kind === "triple_tap") {
-      if (state.page !== 0) {
-        state.page = 0
-        void sync()
-      }
+      const changed = state.page !== 0 || state.notesPage !== 0
+      state.page = 0
+      state.notesPage = 0
+      if (changed) void sync()
     }
   })
 
   s.input.onButtonPress((press) => {
     if (press && press.pressType === "long") toggleVisible()
-    else if (state.mode === "dictate") nextNotesPage()
     else nextPage()
   })
 

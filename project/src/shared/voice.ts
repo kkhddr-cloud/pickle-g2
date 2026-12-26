@@ -136,6 +136,27 @@ export function normalizeSpeech(raw: string): {compact: string; numbers: string[
   return {compact, numbers: extractNumbers(spaced)}
 }
 
+/**
+ * Checklist items whose 3–4 digit number appears in `numbers` (exact first,
+ * then ignoring leading zeros: "612" ↔ "0612").
+ */
+export function findItemIndexesByNumber(numbers: string[], items: Array<{text: string}>): number[] {
+  const out: number[] = []
+  if (!numbers || numbers.length === 0) return out
+  for (let i = 0; i < items.length; i++) {
+    const nums = itemNumbers(items[i].text)
+    if (nums.some((n) => numbers.indexOf(n) !== -1)) out.push(i)
+  }
+  if (out.length === 0) {
+    const loose = numbers.map(stripZeros)
+    for (let i = 0; i < items.length; i++) {
+      const nums = itemNumbers(items[i].text).map(stripZeros)
+      if (nums.some((n) => loose.indexOf(n) !== -1)) out.push(i)
+    }
+  }
+  return out
+}
+
 export function parseVoice(raw: string, items: Array<{text: string}>): VoiceResult {
   const {compact, spaced} = compactOf(raw)
   const numbers = extractNumbers(spaced)
@@ -154,19 +175,7 @@ export function parseVoice(raw: string, items: Array<{text: string}>): VoiceResu
   const itemIndexes: number[] = []
   if (intent) {
     // 1) by number: exact digits first, then leading-zero-insensitive ("612" ↔ "0612").
-    if (numbers.length > 0) {
-      for (let i = 0; i < items.length; i++) {
-        const nums = itemNumbers(items[i].text)
-        if (nums.some((n) => numbers.indexOf(n) !== -1)) itemIndexes.push(i)
-      }
-      if (itemIndexes.length === 0) {
-        const loose = numbers.map(stripZeros)
-        for (let i = 0; i < items.length; i++) {
-          const nums = itemNumbers(items[i].text).map(stripZeros)
-          if (nums.some((n) => loose.indexOf(n) !== -1)) itemIndexes.push(i)
-        }
-      }
-    }
+    for (const idx of findItemIndexesByNumber(numbers, items)) itemIndexes.push(idx)
     // 2) by item text (no number matched): the sentence contains the item's text.
     if (itemIndexes.length === 0) {
       for (let i = 0; i < items.length; i++) {

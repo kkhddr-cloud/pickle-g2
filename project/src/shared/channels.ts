@@ -18,9 +18,6 @@ export interface DictationNote {
   ts: number
 }
 
-/** Glasses mode: checklist board, or field dictation. */
-export type AppMode = "checklist" | "dictate"
-
 /** Outcome of a phone-side copy / share request. */
 export interface NotesActionResult {
   ok: boolean
@@ -73,11 +70,9 @@ export interface AppState {
   items: ChecklistItem[]
   page: number
   visible: boolean
-  /** "checklist" (default) or "dictate" (field dictation). */
-  mode: AppMode
-  /** Dictated lines, oldest first. */
+  /** Dictated lines, oldest first (the newest window is always shown). */
   notes: DictationNote[]
-  /** 0 = newest page (last `pageSize` lines), 1 = the chunk before it … */
+  /** 0 = newest window (last N lines, auto-scroll), 1 = the chunk before it … */
   notesPage: number
   /** Computed by the background before it is sent to / loaded by the UI. */
   notesPages: number
@@ -116,8 +111,7 @@ export interface Channels {
   /** Force a fresh display.render() (used by "안경에 띄우기" / the status badge). */
   rerender: Rpc<Record<string, never>, AppState>
 
-  // Field dictation (현장 받아쓰기) — v1.0.3
-  setMode: Rpc<{mode: AppMode}, AppState>
+  // Field dictation (현장 받아쓰기) — always on, together with the checklist
   updateNote: Rpc<{id: string; text: string}, AppState>
   removeNote: Rpc<{id: string}, AppState>
   clearNotes: Rpc<Record<string, never>, AppState>
