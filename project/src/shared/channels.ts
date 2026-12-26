@@ -48,7 +48,19 @@ export interface Settings {
   listen: boolean
   /** Use the glasses microphone (Korean voice commands) to check / undo / move pages. */
   voiceControl: boolean
+  /** Record glasses-mic speech as field dictation notes at all (받아쓰기 켜/꺼). */
+  dictateEnabled: boolean
+  /** Which utterances become notes: wake word only / cow number·farm keyword / everything. */
+  dictateFilter: DictateFilter
 }
+
+/**
+ * v1.0.5 받아쓰기 신호 필터.
+ *  - "trigger": only after the wake word 기록 / 메모 / 피클 (chit-chat blocked)
+ *  - "smart": only with a 3–4 digit cow number or a farm keyword
+ *  - "all": every final utterance (v1.0.4 behaviour)
+ */
+export type DictateFilter = "trigger" | "smart" | "all"
 
 export interface DisplayDiagnostics {
   /** Host reported drawable display capabilities (session.capabilities.display). */

@@ -5,13 +5,17 @@
  * v1.0.4: unified checklist + field dictation on ONE board (header + 6 body
  * lines), auto-scroll (the newest dictated window is always on screen) and
  * always-on voice (control commands, check/uncheck, dictation + auto-check).
+ *
+ * v1.0.5: dictation signal filters (trigger 호출어 / smart 개체·축산 / all),
+ * 받아쓰기 ON/OFF ("받아쓰기 켜/꺼", "마이크 켜/꺼") and the mic badge in the
+ * glasses header.
  */
 
 import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
 import type {AppState, Channels, DisplayDiagnostics} from "../src/shared/channels"
 import {startMiniapp} from "../src/background/app"
-import {normalizeDictation} from "../src/shared/voice"
+import {filterDictation, normalizeDictation} from "../src/shared/voice"
 
 type Frame = Array<{id?: string; type?: string; text?: string; box?: unknown; style?: Record<string, unknown>}>
 type Fake = ReturnType<typeof fakeSession<Channels>>
@@ -73,6 +77,8 @@ async function main() {
   assert.ok(st.displayDebug, "displayDebug is always present")
   assert.match(st.displayDebug || "", /화면 정보 없음/, "no display capabilities yet → assumed size")
   assert.equal(st.displayDiag?.ready, false, "displayDiag.ready false until capabilities.display arrives")
+  assert.equal(st.settings.dictateEnabled, true, "v1.0.5: dictation on by default")
+  assert.equal(st.settings.dictateFilter, "trigger", "v1.0.5: default filter = trigger (wake word)")
 
   // Capabilities arrive late → the app re-renders on its own.
   let rendersBefore = renderCalls(fake).length
@@ -104,7 +110,7 @@ async function main() {
   assert.equal(opts && opts.durationMs, undefined, "no durationMs → pinned")
   let {lines} = board(fake)
   assert.equal(lines.length, 5, "header + 4 checklist items (no notes yet)")
-  assert.equal(lines[0], "✓ 0/4 · ✎ 0", "header: ✓완료/전체 · ✎메모수 (long default title omitted)")
+  assert.equal(lines[0], "✓ 0/4 · ✎ 0 · 🎙대기", "header: ✓완료/전체 · ✎메모수 · mic filter badge (long default title omitted)")
   assert.equal(lines[1], "□ 여성일 체크리스트")
   assert.equal(lines[2], "□ 0612 수정")
   assert.equal(lines[4], "□ 0455 감정")
@@ -154,7 +160,7 @@ async function main() {
   assert.equal(st.pages, 2, "10 items / 6 per page = 2 pages (checklist only)")
   lines = board(fake).lines
   assert.equal(lines.length, 7, "header + 6 items on page 1")
-  assert.equal(lines[0], "여성일 · ✓ 0/10 · ✎ 0", "header: short title · ✓완료/전체 · ✎메모수")
+  assert.equal(lines[0], "✓ 0/10 · ✎ 0 · 🎙대기", "header: counts + mic badge (title omitted when it no longer fits)")
 
   fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
   await fake.settled(20)
@@ -184,6 +190,12 @@ async function main() {
   assert.equal(st.notes.length, 0)
   assert.equal(st.settings.voiceControl, true, "voice control defaults on")
 
+  // v1.0.5: the rest of the v1.0.4 unified-voice tests run in "all" mode
+  // (every utterance recorded); the filters themselves are tested in §12.
+  st = (await fake.request("setSettings", {settings: {...st.settings, dictateFilter: "all"}})) as AppState
+  assert.equal(st.settings.dictateFilter, "all")
+  assert.match(board(fake).lines[0], /🎙전체$/, "header badge switches to 전체")
+
   // Interim (isFinal:false) transcripts are ignored.
   await hear(fake, "0612 완료", false)
   st = await stateOf(fake)
@@ -201,7 +213,7 @@ async function main() {
   // Now both checklist and dictation share the board: 3 checklist + 3 notes.
   assert.equal(st.pages, 3, "9 items / 3 per page when notes share the board")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/9 · ✎ 1")
+  assert.equal(lines[0], "✓ 1/9 · ✎ 1 · 🎙전체")
   assert.equal(lines[1], "✓ 0612 수정")
   assert.equal(lines[2], "□ 0231 낭종")
   assert.equal(lines[3], "□ 0455 감정")
@@ -263,12 +275,19 @@ async function main() {
   assert.equal(st.items[8]?.done, false, '"되돌리기" undoes the last check')
   assert.equal(st.notes.length, 7, "되돌리기 not stored")
 
-  // "기록 시작" / "기록 끝" are absorbed (no mode switch, never stored).
+  // Legacy mode words map to 받아쓰기 켜/꺼 (never stored).
   await hear(fake, "기록 시작")
-  await hear(fake, "기록 끝")
   st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, true, '"기록 시작" → 받아쓰기 켜짐')
   assert.equal(st.notes.length, 7, "mode words never stored")
   assert.equal(st.items.length, 9, "mode words do not change the checklist")
+  await hear(fake, "기록 끝")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, false, '"기록 끝" → 받아쓰기 꺼짐')
+  await hear(fake, "기록 시작")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, true, '"기록 시작" → 받아쓰기 켜짐 again')
+  assert.equal(st.notes.length, 7, "mode words never stored")
 
   // Page / screen commands, never stored.
   await hear(fake, "다음 페이지")
@@ -358,7 +377,7 @@ async function main() {
   assert.equal(st.notesPage, 0, "newest window is shown")
   lines = board(fake).lines
   assert.equal(lines.length, 7, "header + newest 6 dictated lines")
-  assert.equal(lines[0], "✎ 8 · 1/2")
+  assert.equal(lines[0], "✎ 8 · 1/2 · 🎙전체")
   assert.equal(lines[1], "1234 공태 피지", "oldest line of the newest window at the top")
   assert.equal(lines[6], "9050 수정", "latest line at the bottom")
 
@@ -421,7 +440,7 @@ async function main() {
   st = (await fake.request("setText", {text: simList, title: "여성일"})) as AppState
   lines = board(fake).lines
   assert.equal(lines.length, 6, "checklist only → header + 5 items (max 6)")
-  assert.equal(lines[0], "여성일 · ✓ 0/5 · ✎ 0")
+  assert.equal(lines[0], "✓ 0/5 · ✎ 0 · 🎙전체")
 
   // "3745 임신": dictated AND auto-checks 3745.
   await hear(fake, "3745 임신")
@@ -430,7 +449,7 @@ async function main() {
   assert.equal(st.notes[0]?.text, "3745 임신")
   assert.equal(st.pages, 2, "5 items / 3 per page when the board is shared")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 1")
+  assert.equal(lines[0], "✓ 1/5 · ✎ 1 · 🎙전체")
   assert.equal(lines[1], "□ 0612 수정", "checklist top area")
   assert.equal(lines[3], "□ 0455 감정")
   assert.equal(lines[4], "✎ 3745 임신", "dictation bottom area")
@@ -450,7 +469,7 @@ async function main() {
   st = await stateOf(fake)
   assert.equal(st.notesPages, 2, "4 notes / 3 per window = 2 windows")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 4")
+  assert.equal(lines[0], "✓ 1/5 · ✎ 4 · 🎙전체")
   assert.equal(lines[4], "✎ 4496 1646 sf", "auto-scroll within the 3-line dictation area")
   assert.equal(lines[6], "✎ 1234 공태 피지")
 
@@ -532,7 +551,7 @@ async function main() {
   assert.equal(st.page, 0)
   assert.equal(st.notifications.length, 2)
   lines = board(fake).lines
-  assert.equal(lines[0], "권영학 · ✓ 1/2 · ✎ 7")
+  assert.equal(lines[0], "✓ 1/2 · ✎ 7 · 🎙전체")
   assert.equal(lines[1], "✓ 0412 감정")
   assert.equal(lines[2], "□ 0520 수정")
   assert.equal(lines[3], "✎ 9070 무발정", "latest 3 notes still below the checklist")
@@ -629,20 +648,215 @@ async function main() {
   assert.equal(st.items.length, 0)
   assert.equal(st.notes.length, beforeRemove - 1)
   lines = board(fake).lines
-  assert.equal(lines[0], `✎ ${beforeRemove - 1}`)
+  assert.equal(lines[0], `✎ ${beforeRemove - 1} · 🎙전체`)
   assert.equal(lines[lines.length - 1], "0455 완료", "notes-only board keeps showing the newest lines")
 
   // Persistence: state is in session.storage (no mode field any more).
   const saved = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
   assert.ok(Array.isArray(saved.notes), "notes saved in storage")
   assert.equal((saved as unknown as {mode?: string}).mode, undefined, "mode removed in v1.0.4")
+  assert.equal(saved.settings.dictateFilter, "all", "dictateFilter saved in storage")
+  assert.equal(saved.settings.dictateEnabled, true, "dictateEnabled saved in storage")
+
+  // 12) v1.0.5 — dictation signal filters (trigger / smart / all) + 받아쓰기 ON/OFF.
+  st = (await fake.request("clearAll", {})) as AppState
+  st = (await fake.request("clearNotes", {})) as AppState
+  const filterList = ["0612 수정", "0231 낭종", "0455 감정", "3745 낭종", "3746 검진", "0111 추가"].join("\n")
+  st = (await fake.request("setText", {text: filterList, title: "여성일"})) as AppState
+  assert.equal(st.items.length, 6)
+  st = (await fake.request("setSettings", {settings: {...st.settings, dictateEnabled: true, dictateFilter: "trigger"}})) as AppState
+  assert.equal(st.settings.dictateFilter, "trigger")
+  assert.equal(st.settings.dictateEnabled, true)
+  assert.match(board(fake).lines[0], /🎙대기$/, "header badge shows 대기 (trigger)")
+
+  // trigger: chit-chat and bare field lines are IGNORED (no note, no auto-check).
+  await hear(fake, "오늘 날씨 진짜 좋다")
+  await hear(fake, "3745 1624")
+  await hear(fake, "9104 임신")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 0, "trigger: speech without a wake word is ignored")
+  assert.equal(st.items[3]?.done, false, "trigger: ignored speech does not auto-check")
+
+  // trigger: 기록 / 메모 / 피클 start a line; wake word + punctuation are stripped.
+  await hear(fake, "기록 3745 1624")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 1)
+  assert.equal(st.notes[0]?.text, "3745 1624", "기록 wake word stripped")
+  assert.equal(st.items[3]?.done, true, "trigger line auto-checks the checklist number")
+
+  await hear(fake, "메모, 9104 임신")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 2)
+  assert.equal(st.notes[1]?.text, "9104 임신", "메모, wake word + comma stripped")
+
+  await hear(fake, "기록: 4496 1646 sf")
+  st = await stateOf(fake)
+  assert.equal(st.notes[2]?.text, "4496 1646 sf", "기록: wake word + colon stripped")
+
+  await hear(fake, "피클 1234 공태")
+  st = await stateOf(fake)
+  assert.equal(st.notes[3]?.text, "1234 공태", "피클 wake word stripped")
+
+  // Wake word alone stores nothing.
+  await hear(fake, "기록")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 4, "bare wake word stores nothing")
+
+  // trigger: checklist 완료/취소 works WITHOUT a wake word; only 완료 leaves a note.
+  await hear(fake, "0455 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[2]?.done, true, "trigger: 완료 checks without a wake word")
+  assert.equal(st.notes.length, 5, "완료 leaves one note")
+  assert.equal(st.notes[4]?.text, "0455 완료")
+  await hear(fake, "0455 취소")
+  st = await stateOf(fake)
+  assert.equal(st.items[2]?.done, false, "trigger: 취소 unchecks without a wake word")
+  assert.equal(st.notes.length, 5, "취소 never stored")
+  await hear(fake, "3746 체크")
+  st = await stateOf(fake)
+  assert.equal(st.items[4]?.done, true, "trigger: 체크 checks without a wake word")
+  assert.equal(st.notes.length, 6)
+
+  // Control commands still work in trigger mode and are never stored.
+  await hear(fake, "방금 삭제")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 5, "방금 삭제 works in trigger mode")
+  await hear(fake, "화면 숨겨")
+  st = await stateOf(fake)
+  assert.equal(st.visible, false, "화면 숨겨 works in trigger mode")
+  await hear(fake, "화면 켜")
+  st = await stateOf(fake)
+  assert.equal(st.visible, true, "화면 켜 works in trigger mode")
+  assert.equal(st.notes.length, 5, "control commands not stored")
+
+  // 받아쓰기 꺼 / 켜 — any filter, never stored, header badge changes.
+  await hear(fake, "받아쓰기 꺼")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, false, "받아쓰기 꺼 → dictation off")
+  assert.equal(st.notes.length, 5, "받아쓰기 꺼 not stored")
+  assert.match(board(fake).lines[0], /🎙꺼짐$/, "header badge shows 꺼짐")
+
+  await hear(fake, "기록 3745 1624")
+  await hear(fake, "9104 임신")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 5, "dictation off → no notes")
+  await hear(fake, "0111 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[5]?.done, true, "checklist command still works when dictation is off")
+  assert.equal(st.notes.length, 5, "no completion note while dictation is off")
+
+  await hear(fake, "받아쓰기 켜")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, true, "받아쓰기 켜 → dictation on")
+  assert.equal(st.notes.length, 5, "받아쓰기 켜 not stored")
+  assert.match(board(fake).lines[0], /🎙대기$/, "header badge back to 대기 (trigger)")
+
+  await hear(fake, "마이크 꺼")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, false, "마이크 꺼 → dictation off")
+  assert.match(board(fake).lines[0], /🎙꺼짐$/)
+  await hear(fake, "마이크 켜")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, true, "마이크 켜 → dictation on")
+  assert.match(board(fake).lines[0], /🎙대기$/)
+
+  // smart: only 3–4 digit numbers or farm keywords get through.
+  st = (await fake.request("clearNotes", {})) as AppState
+  st = (await fake.request("setSettings", {settings: {...st.settings, dictateEnabled: true, dictateFilter: "smart"}})) as AppState
+  assert.match(board(fake).lines[0], /🎙자동$/, "header badge shows 자동 (smart)")
+
+  await hear(fake, "안녕 오늘 점심 뭐 먹지")
+  await hear(fake, "그냥 잡담이야")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 0, "smart: chit-chat ignored")
+  assert.equal(st.items[1]?.done, false, "smart: ignored speech does not touch the checklist")
+
+  await hear(fake, "0231")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 1, "smart: a 3–4 digit cow number passes")
+  assert.equal(st.notes[0]?.text, "0231")
+  assert.equal(st.items[1]?.done, true, "smart: number line auto-checks the checklist item")
+
+  const smartLines = ["9104 임신", "4496 1646 sf", "1234 공태 피지", "9010 무발정", "9020 재감정", "9021 치료", "9022 f"]
+  for (const line of smartLines) await hear(fake, line)
+  st = await stateOf(fake)
+  assert.deepEqual(
+    st.notes.map((n) => n.text),
+    ["0231", ...smartLines],
+    "smart: numbers + farm keywords pass",
+  )
+
+  await hear(fake, "에프")
+  await hear(fake, "수정 있었어")
+  st = await stateOf(fake)
+  assert.equal(st.notes[st.notes.length - 2]?.text, "에프", "smart: 에프 → f alias passes")
+  assert.equal(st.notes[st.notes.length - 1]?.text, "수정 있었어", "smart: farm keyword without a number passes")
+  const smartCount = st.notes.length
+  await hear(fake, "배고프다")
+  await hear(fake, "화면")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, smartCount, "smart: more chit-chat ignored")
+
+  // smart: checklist 완료 still works without a number/keyword and leaves a note.
+  await hear(fake, "0612 완료")
+  st = await stateOf(fake)
+  assert.equal(st.items[0]?.done, true)
+  assert.equal(st.notes.length, smartCount + 1)
+  assert.equal(st.notes[st.notes.length - 1]?.text, "0612 완료")
+
+  // all: every utterance is stored again.
+  st = (await fake.request("setSettings", {settings: {...st.settings, dictateEnabled: true, dictateFilter: "all"}})) as AppState
+  assert.match(board(fake).lines[0], /🎙전체$/, "header badge shows 전체 (all)")
+  const beforeAll = st.notes.length
+  await hear(fake, "오늘 점심은 국밥이다")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, beforeAll + 1, "all: every utterance is stored")
+  assert.equal(st.notes[st.notes.length - 1]?.text, "오늘 점심은 국밥이다")
+
+  // all + 받아쓰기 꺼 → nothing stored; on again → stored.
+  await hear(fake, "받아쓰기 꺼")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, false)
+  const offCount = st.notes.length
+  await hear(fake, "오늘 점심은 김밥이다")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, offCount, "all + 받아쓰기 꺼 → no note")
+  await hear(fake, "받아쓰기 켜")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, true)
+  await hear(fake, "오늘 점심은 라면이다")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, offCount + 1, "받아쓰기 켜 → all records again")
+
+  // An unknown filter value from settings falls back to the default (trigger).
+  st = (await fake.request("setSettings", {
+    settings: {...st.settings, dictateFilter: "bogus" as unknown as AppState["settings"]["dictateFilter"]},
+  })) as AppState
+  assert.equal(st.settings.dictateFilter, "trigger", "invalid dictateFilter → trigger")
+  assert.match(board(fake).lines[0], /🎙대기$/)
+
+  const saved2 = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(saved2.settings.dictateFilter, "trigger")
+  assert.equal(saved2.settings.dictateEnabled, true)
+
+  // Unit checks for the shared filter helper.
+  assert.equal(filterDictation("기록 3745 1624", "trigger"), "3745 1624")
+  assert.equal(filterDictation("메모, 9104 임신", "trigger"), "9104 임신")
+  assert.equal(filterDictation("피클: 4496 1646 sf", "trigger"), "4496 1646 sf")
+  assert.equal(filterDictation("3745 1624", "trigger"), null, "trigger blocks a line without a wake word")
+  assert.equal(filterDictation("기록", "trigger"), null, "wake word alone → nothing")
+  assert.equal(filterDictation("3 7 4 5", "smart"), "3745", "smart joins spaced digits and passes the number")
+  assert.equal(filterDictation("9104 임신", "smart"), "9104 임신")
+  assert.equal(filterDictation("f", "smart"), "f")
+  assert.equal(filterDictation("오늘 점심 뭐 먹지", "smart"), null)
+  assert.equal(filterDictation("그냥 잡담", "all"), "그냥 잡담")
 
   console.log(
     "smoke test OK —",
     renderCalls(fake).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (auto-scroll + simultaneous)",
+    "storage keys, unified board = 1 text element (auto-scroll + simultaneous + v1.0.5 filters)",
   )
 }
 

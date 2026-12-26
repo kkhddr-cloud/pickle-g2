@@ -554,6 +554,63 @@ h2 {
 }
 
 /* ── field dictation ──────────────────────────────────── */
+.dictate-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dictate-toggle {
+  width: 100%;
+  font-weight: 700;
+}
+
+.dictate-toggle.on {
+  background: rgba(74, 222, 128, 0.16);
+  border-color: rgba(74, 222, 128, 0.6);
+  color: var(--accent);
+}
+
+.dictate-toggle.off {
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: var(--danger);
+}
+
+.filter-chips {
+  display: flex;
+  gap: 6px;
+}
+
+.fchip {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 42px;
+  padding: 6px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card2);
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.fchip.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.fchip:active {
+  transform: scale(0.98);
+}
+
+.dictate-hint {
+  margin: 0;
+}
+
 .big-actions {
   display: flex;
   gap: 8px;

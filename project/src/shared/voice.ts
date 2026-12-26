@@ -13,12 +13,24 @@
  *   "이전 쪽"          → previous page
  *   "화면 숨겨" / "화면 켜"
  *   "되돌리기" / "방금 취소" → undo the last check
+ *   "받아쓰기 켜" / "마이크 켜" → record dictation again
+ *   "받아쓰기 꺼" / "마이크 꺼" → stop recording dictation (checklist commands keep working)
  */
+
+import type {DictateFilter} from "./channels"
 
 export type VoiceAction = "nextPage" | "prevPage" | "show" | "hide" | "undoLast"
 export type VoiceIntent = "done" | "undo"
-/** Control commands heard while the dictation (받아쓰기) mode is on. */
-export type DictateCommand = "startDictate" | "endDictate" | "deleteLast" | "nextPage" | "prevPage" | "hide" | "show" | null
+/** Control commands heard on the glasses mic (never stored as notes). */
+export type DictateCommand =
+  | "dictateOn"
+  | "dictateOff"
+  | "deleteLast"
+  | "nextPage"
+  | "prevPage"
+  | "hide"
+  | "show"
+  | null
 
 export interface VoiceResult {
   /** Digit groups (3–4 digits) heard in the sentence. */
@@ -192,17 +204,27 @@ export function parseVoice(raw: string, items: Array<{text: string}>): VoiceResu
 // Field dictation (현장 받아쓰기)
 // ---------------------------------------------------------------------------
 
-const DICTATE_START_PHRASES = ["기록시작", "받아쓰기", "받아쓰기시작", "받아적기", "메모시작"]
-const DICTATE_END_PHRASES = [
+const DICTATE_ON_PHRASES = [
+  "받아쓰기켜",
+  "마이크켜",
+  "받아쓰기시작",
+  "받아쓰기",
+  "받아적기",
+  "메모시작",
+  "기록시작",
+]
+const DICTATE_OFF_PHRASES = [
+  "받아쓰기꺼",
+  "마이크꺼",
+  "받아쓰기끝",
+  "받아쓰기종료",
+  "받아쓰기모드끝",
   "기록끝",
   "기록종료",
   "기록끝내",
   "기록중지",
   "체크모드",
   "체크리스트",
-  "받아쓰기끝",
-  "받아쓰기종료",
-  "받아쓰기모드끝",
 ]
 const DELETE_LAST_PHRASES = ["방금삭제", "마지막삭제", "방금지워", "마지막지워", "지워", "지워줘", "삭제"]
 
@@ -220,25 +242,26 @@ function matchesCmd(compact: string, phrases: string[]): boolean {
   return false
 }
 
-/** "기록 시작" / "받아쓰기" / "메모 시작" — switch the glasses into dictation. */
+/** "받아쓰기 켜" / "받아쓰기" / "기록 시작" — turn dictation on. */
 export function isDictateStart(raw: string): boolean {
   const {compact} = compactOf(raw)
   if (!compact) return false
-  if (matchesCmd(compact, DICTATE_END_PHRASES)) return false
-  return matchesCmd(compact, DICTATE_START_PHRASES)
+  if (matchesCmd(compact, DICTATE_OFF_PHRASES)) return false
+  return matchesCmd(compact, DICTATE_ON_PHRASES)
 }
 
-/** Control commands inside dictation mode (never stored as notes). */
+/** Control commands (never stored as notes). Independent of the dictation filter. */
 export function matchDictationCommand(raw: string): DictateCommand {
   const {compact} = compactOf(raw)
   if (!compact) return null
-  if (matchesCmd(compact, DICTATE_END_PHRASES)) return "endDictate"
+  // OFF before ON: "받아쓰기 꺼" also contains the ON phrase "받아쓰기".
+  if (matchesCmd(compact, DICTATE_OFF_PHRASES)) return "dictateOff"
+  if (matchesCmd(compact, DICTATE_ON_PHRASES)) return "dictateOn"
   if (matchesCmd(compact, DELETE_LAST_PHRASES)) return "deleteLast"
   if (matchesCmd(compact, NEXT_PHRASES)) return "nextPage"
   if (matchesCmd(compact, PREV_PHRASES)) return "prevPage"
   if (matchesCmd(compact, HIDE_PHRASES)) return "hide"
   if (matchesCmd(compact, SHOW_PHRASES)) return "show"
-  if (matchesCmd(compact, DICTATE_START_PHRASES)) return "startDictate"
   return null
 }
 
@@ -297,4 +320,106 @@ export function normalizeDictation(raw: string): string {
   t = convertKoreanDigitRuns(t)
   t = mergeDictationDigits(t)
   return t.replace(/\s+/g, " ").trim()
+}
+
+// ---------------------------------------------------------------------------
+// v1.0.5 — dictation signal filter (호출어 / 개체·축산 자동 / 전부)
+// ---------------------------------------------------------------------------
+
+/** Wake words that start an intentional dictation line in "trigger" mode. */
+export const WAKE_WORDS = ["기록", "메모", "피클"]
+
+/** Farm / livestock words that mark real field speech in "smart" mode. */
+export const SMART_KEYWORDS = [
+  "임신",
+  "공태",
+  "무발정",
+  "피지",
+  "재감정",
+  "수정",
+  "유산",
+  "분만",
+  "치료",
+  "주사",
+  "난포",
+  "황체",
+  "sf",
+  "f",
+]
+
+/** STT often hears the Latin letters at the end of a line as Korean syllable names. */
+const KEYWORD_ALIASES: Record<string, string[]> = {
+  sf: ["에스에프"],
+  f: ["에프"],
+}
+
+/** 3–4 digit cow numbers inside an already-normalized utterance. */
+export function dictationNumbers(normalized: string): string[] {
+  const out: string[] = []
+  const re = /\d+/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(normalized || ""))) {
+    const n = m[0]
+    if (n.length >= 3 && n.length <= 4 && out.indexOf(n) === -1) out.push(n)
+  }
+  return out
+}
+
+/**
+ * "trigger" mode: the normalized utterance must START with 기록 / 메모 / 피클.
+ * Returns the body with the wake word (and the punctuation after it) removed,
+ * or null when the utterance does not start with a wake word (or is empty).
+ */
+export function stripWakeWord(normalized: string): string | null {
+  const text = (normalized || "").trim()
+  if (!text) return null
+  const toks = text.split(/\s+/)
+  for (const w of WAKE_WORDS) {
+    if (toks[0] === w) {
+      const body = toks.slice(1).join(" ").trim()
+      return body || null
+    }
+  }
+  // "기록3745" — wake word glued to the digits.
+  for (const w of WAKE_WORDS) {
+    if (text.indexOf(w) === 0) {
+      const rest = text.slice(w.length).replace(/^[\s:,-]+/, "").trim()
+      if (rest && /^\d/.test(rest)) return rest
+    }
+  }
+  return null
+}
+
+/** "smart" mode: a 3–4 digit cow number or a farm keyword is in the utterance. */
+export function hasDictationSignal(normalized: string): boolean {
+  const text = (normalized || "").trim()
+  if (!text) return false
+  if (dictationNumbers(text).length > 0) return true
+  const lower = text.toLowerCase()
+  const toks = lower.split(/\s+/)
+  for (const kw of SMART_KEYWORDS) {
+    if (/^[a-z]+$/.test(kw)) {
+      if (toks.indexOf(kw) !== -1) return true
+      const aliases = KEYWORD_ALIASES[kw]
+      if (aliases && aliases.some((a) => lower.indexOf(a) !== -1)) return true
+    } else if (lower.indexOf(kw) !== -1) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Decide what one final utterance contributes to the dictation notes.
+ * Returns the text to save, or null when the filter blocks it.
+ *   - trigger: only with a wake word; the wake word is stripped
+ *   - smart: only with a cow number or farm keyword (text kept as heard)
+ *   - all: every utterance
+ */
+export function filterDictation(spoken: string, filter: DictateFilter): string | null {
+  const text = normalizeDictation(spoken)
+  if (!text) return null
+  if (filter === "all") return text
+  if (filter === "trigger") return stripWakeWord(text)
+  return hasDictationSignal(text) ? text : null
 }

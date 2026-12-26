@@ -14,9 +14,16 @@
  */
 
 import type {PhoneNotificationData, RenderElement, RenderResult, TranscriptionData, TypedMiniappSession} from "@mentra/miniapp/background"
-import type {AppState, Channels, ChecklistItem, DictationNote, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
+import type {AppState, Channels, ChecklistItem, DictateFilter, DictationNote, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
-import {findItemIndexesByNumber, matchDictationCommand, normalizeDictation, parseVoice} from "../shared/voice"
+import {
+  dictationNumbers,
+  filterDictation,
+  findItemIndexesByNumber,
+  matchDictationCommand,
+  normalizeDictation,
+  parseVoice,
+} from "../shared/voice"
 
 const STORAGE_KEY = "pickleG2.state.v1"
 const MAX_NOTIFICATIONS = 30
@@ -30,6 +37,9 @@ const DEFAULT_SETTINGS: Settings = {
   autoPin: true,
   listen: true,
   voiceControl: true,
+  dictateEnabled: true,
+  // 가장 잡담 차단이 확실한 호출어("기록"/"메모"/"피클") 모드가 기본.
+  dictateFilter: "trigger",
 }
 
 function defaultSettings(): Settings {
@@ -39,6 +49,8 @@ function defaultSettings(): Settings {
     autoPin: DEFAULT_SETTINGS.autoPin,
     listen: DEFAULT_SETTINGS.listen,
     voiceControl: DEFAULT_SETTINGS.voiceControl,
+    dictateEnabled: DEFAULT_SETTINGS.dictateEnabled,
+    dictateFilter: DEFAULT_SETTINGS.dictateFilter,
   }
 }
 
@@ -245,6 +257,14 @@ function charEm(ch: string): number {
   return ch.charCodeAt(0) < 0x80 ? 0.55 : 1
 }
 
+/** Short glasses-header badge for the dictation filter (fits the 16em header budget). */
+function dictateBadge(): string {
+  if (!state.settings.dictateEnabled) return "🎙꺼짐"
+  if (state.settings.dictateFilter === "smart") return "🎙자동"
+  if (state.settings.dictateFilter === "all") return "🎙전체"
+  return "🎙대기"
+}
+
 function emWidth(text: string): number {
   let em = 0
   for (const ch of text) em += charEm(ch)
@@ -323,22 +343,28 @@ async function renderGlasses(notifyUi = true): Promise<void> {
   for (const it of state.items) if (it.done) done += 1
 
   const title = state.title.trim()
-  // Header (`✓완료/전체 · ✎메모수`) stays short enough to fit one row: the
-  // title is only prefixed when it fits, and a notes-page suffix only when
-  // it fits on the same line.
+  // Header (`✓완료/전체 · ✎메모수 · 🎙대기/자동/전체/꺼짐`) stays short enough to
+  // fit one row: the title and the notes-page suffix are only prefixed/appended
+  // when they fit together with the mic badge on the same line.
   const HEADER_EM = 16
+  const mic = ` · ${dictateBadge()}`
   let header: string
   if (!hasItems) {
     header = `✎ ${state.notes.length}`
-    if (nPages > 1) header += ` · ${state.notesPage + 1}/${nPages}`
+    if (nPages > 1) {
+      const suffix = ` · ${state.notesPage + 1}/${nPages}`
+      if (emWidth(header + suffix + mic) <= HEADER_EM) header += suffix
+    }
+    if (emWidth(header + mic) <= HEADER_EM) header += mic
   } else {
     const counts = `✓ ${done}/${state.items.length} · ✎ ${state.notes.length}`
     const withTitle = title ? `${title} · ${counts}` : counts
-    header = title && emWidth(withTitle) <= HEADER_EM ? withTitle : counts
+    header = title && emWidth(withTitle + mic) <= HEADER_EM ? withTitle : counts
     if (nPages > 1) {
       const suffix = ` · ✎${state.notesPage + 1}/${nPages}`
-      if (emWidth(header + suffix) <= HEADER_EM) header += suffix
+      if (emWidth(header + suffix + mic) <= HEADER_EM) header += suffix
     }
+    if (emWidth(header + mic) <= HEADER_EM) header += mic
   }
 
   const lines: string[] = [fitLine(header)]
@@ -427,12 +453,18 @@ function sanitizeStringList(value: unknown, fallback: string[]): string[] {
 
 function sanitizeSettings(value: unknown): Settings {
   const v = (value && typeof value === "object" ? value : {}) as Partial<Settings>
+  const filter: DictateFilter =
+    v.dictateFilter === "trigger" || v.dictateFilter === "smart" || v.dictateFilter === "all"
+      ? v.dictateFilter
+      : DEFAULT_SETTINGS.dictateFilter
   return {
     keywords: sanitizeStringList(v.keywords, DEFAULT_SETTINGS.keywords),
     apps: sanitizeStringList(v.apps, DEFAULT_SETTINGS.apps),
     autoPin: typeof v.autoPin === "boolean" ? v.autoPin : DEFAULT_SETTINGS.autoPin,
     listen: typeof v.listen === "boolean" ? v.listen : DEFAULT_SETTINGS.listen,
     voiceControl: typeof v.voiceControl === "boolean" ? v.voiceControl : DEFAULT_SETTINGS.voiceControl,
+    dictateEnabled: typeof v.dictateEnabled === "boolean" ? v.dictateEnabled : DEFAULT_SETTINGS.dictateEnabled,
+    dictateFilter: filter,
   }
 }
 
@@ -667,7 +699,17 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   const res = parseVoice(spoken, state.items)
   const cmd = matchDictationCommand(spoken)
 
-  // ── 1) Control commands — never stored as notes ──────────────────────
+  // ── 1) Control commands — never stored, independent of the dictation filter ──
+  if (cmd === "dictateOn" || cmd === "dictateOff") {
+    const on = cmd === "dictateOn"
+    const changed = state.settings.dictateEnabled !== on
+    state.settings.dictateEnabled = on
+    state.lastVoice = on
+      ? `받아쓰기 켜짐 (${dictateFilterLabel(state.settings.dictateFilter)})`
+      : "받아쓰기 꺼짐 — 체크 명령만 들어요"
+    await sync(changed)
+    return
+  }
   if (res.action === "nextPage" || res.action === "prevPage") {
     const r = stepPages(res.action === "nextPage" ? "next" : "prev")
     state.lastVoice = r.changed ? r.label : "이동할 페이지 없음"
@@ -704,14 +746,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     }
     return
   }
-  if (cmd === "startDictate" || cmd === "endDictate") {
-    // Unified screen: no mode to switch — everything is always heard.
-    state.lastVoice = "통합 모드 — 그냥 말하면 받아씁니다"
-    await sync(false)
-    return
-  }
 
-  // ── 2) Checklist check / uncheck ─────────────────────────────────────
+  // ── 2) Checklist check / uncheck — no wake word needed, any filter ─────
   const want = res.intent === "done" ? true : res.intent === "undo" ? false : null
   if (want !== null && res.itemIndexes.length > 0) {
     const labels: string[] = []
@@ -732,8 +768,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
       if (toggled === 0 && want) parts.push(`${labels.join(", ")} 이미 ✓`)
       else parts.push(`${labels.join(", ")} ${want ? "✓" : "□"}`)
     }
-    if (want) {
-      // Completion also leaves the line in the dictated record.
+    if (want && state.settings.dictateEnabled) {
+      // Completion also leaves the line in the dictated record (받아쓰기 ON일 때만).
       const text = normalizeDictation(spoken)
       const note = text ? appendNote(text) : null
       if (note) parts.push(`✎ ${shortLabel(note.text)}`)
@@ -751,14 +787,15 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     return
   }
 
-  // ── 3) Field dictation (+ auto-check a checklist number in the line) ─
-  const text = normalizeDictation(spoken)
+  // ── 3) Field dictation (filtered) (+ auto-check a checklist number) ────
+  if (!state.settings.dictateEnabled) return
+  const text = filterDictation(spoken, state.settings.dictateFilter)
   if (!text) return
   const note = appendNote(text)
   if (!note) return
 
   const autoLabels: string[] = []
-  for (const idx of findItemIndexesByNumber(res.numbers, state.items)) {
+  for (const idx of findItemIndexesByNumber(dictationNumbers(text), state.items)) {
     const it = state.items[idx] as ChecklistItem | undefined
     if (it && !it.done) {
       it.done = true
@@ -770,6 +807,12 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   if (autoLabels.length > 0) parts.push(`✓ ${autoLabels.join(", ")}`)
   state.lastVoice = parts.join(" · ").slice(0, 120)
   await sync()
+}
+
+function dictateFilterLabel(f: DictateFilter): string {
+  if (f === "smart") return "개체·축산 자동"
+  if (f === "all") return "전부 받아씀"
+  return '호출어 "기록/메모"'
 }
 
 /** Subscribe to the glasses mic only while voice control is on. */
@@ -788,14 +831,26 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
             "되돌리기",
             "체크",
             "받아쓰기",
-            "기록 시작",
-            "기록 끝",
+            "받아쓰기 켜",
+            "받아쓰기 꺼",
+            "마이크 켜",
+            "마이크 꺼",
+            "기록",
+            "메모",
+            "피클",
             "방금 삭제",
             "임신",
             "공태",
             "무발정",
             "피지",
+            "재감정",
             "수정",
+            "유산",
+            "분만",
+            "치료",
+            "주사",
+            "난포",
+            "황체",
           ],
         }),
       ).catch((err) => {
@@ -956,7 +1011,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     await stateReady
     state.settings = sanitizeSettings(settings)
     updateVoiceSubscription(s)
-    return sync(false)
+    return sync()
   })
 
   s.ui.handle("rerender", async () => {

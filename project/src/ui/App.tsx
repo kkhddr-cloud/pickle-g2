@@ -1,5 +1,15 @@
 import {useEffect, useRef, useState} from "react"
-import type {AppState, Settings} from "../shared/channels"
+import type {AppState, DictateFilter, Settings} from "../shared/channels"
+
+const FILTER_OPTIONS: Array<{value: DictateFilter; label: string; example: string}> = [
+  {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "메모 9104 임신"'},
+  {value: "smart", label: "개체·축산 자동", example: '"3745 1624" / "9104 임신"'},
+  {value: "all", label: "전부", example: '"3745 1624" / "9104 임신" (무엇이든 받아씀)'},
+]
+
+function filterInfo(f: DictateFilter): {value: DictateFilter; label: string; example: string} {
+  return FILTER_OPTIONS.find((o) => o.value === f) || FILTER_OPTIONS[0]
+}
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`
@@ -85,6 +95,9 @@ export function App() {
   const notesText = notes.map((n) => n.text).join("\n")
   // Newest dictated line first, so the phone list shows it without scrolling.
   const recentNotes = [...notes].reverse()
+  const curFilter = filterInfo(s.settings.dictateFilter)
+  const dictateOn = s.settings.dictateEnabled !== false
+  const dictateExample = curFilter.example
 
   const submitPaste = async (): Promise<void> => {
     const text = pasteText.trim()
@@ -251,7 +264,9 @@ export function App() {
   const voiceHint =
     s.lastVoice ||
     (s.settings.voiceControl
-      ? '말해보세요: "3745 완료" · "3745 임신" · "다음 페이지" — 모드 전환 없이 체크+받아쓰기'
+      ? s.settings.dictateEnabled
+        ? `말해보세요: ${curFilter.example} · "3745 완료" · "다음 페이지"`
+        : '받아쓰기 꺼짐 — "3745 완료" 체크는 됨 · "받아쓰기 켜"로 켜기'
       : "음성 체크 꺼짐 (설정에서 켜기)")
 
   return (
@@ -389,6 +404,37 @@ export function App() {
           </div>
         ) : null}
 
+        {/* 받아쓰기 ON/OFF + 돈 받아쓰기 신호 3종 칩 — 현장 1탭 전환 */}
+        <div className="dictate-controls">
+          <button
+            type="button"
+            className={`btn dictate-toggle ${dictateOn ? "on" : "off"}`}
+            aria-pressed={dictateOn}
+            onClick={() => updateSettings({dictateEnabled: !dictateOn})}
+          >
+            {dictateOn ? "🎙 받아쓰기 ON" : "🔇 받아쓰기 OFF"}
+          </button>
+          <div className="filter-chips" role="group" aria-label="받아쓰기 신호 필터">
+            {FILTER_OPTIONS.map((o) => (
+              <button
+                key={o.value}
+                type="button"
+                className={`fchip ${s.settings.dictateFilter === o.value ? "on" : ""}`}
+                aria-pressed={s.settings.dictateFilter === o.value}
+                onClick={() => updateSettings({dictateFilter: o.value})}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
+          <p className="muted small dictate-hint">
+            {dictateOn
+              ? `지금 신호: ${curFilter.label} — 예: ${dictateExample}`
+              : '받아쓰기 꺼짐 — "3745 완료/취소" 체크 명령만 동작합니다.'}{" "}
+            말로도 <b>"받아쓰기 켜"</b> / <b>"받아쓰기 꺼"</b>.
+          </p>
+        </div>
+
         <div className="big-actions">
           <button type="button" className="btn primary big" onClick={() => void copyAll()}>
             전체 복사
@@ -400,9 +446,15 @@ export function App() {
 
         {notes.length === 0 ? (
           <p className="muted">
-            안경 보고 말하면 체크리스트 옆에 바로 받아씁니다. 모드 전환 필요 없음.
-            <br />
-            예: "여성일 3745 1624", "4496 1646 sf", "9104 임신"
+            {!dictateOn ? (
+              <>받아쓰기가 꺼져 있어요. 위 <b>받아쓰기 ON</b>을 누르거나 "받아쓰기 켜"라고 말하세요.</>
+            ) : (
+              <>
+                안경 보고 말하면 체크리스트 옆에 바로 받아씁니다. 모드 전환 필요 없음.
+                <br />
+                예: {dictateExample}
+              </>
+            )}
           </p>
         ) : (
           <div className="items">
@@ -578,9 +630,9 @@ export function App() {
               <span>음성 체크 · 현장 받아쓰기 (안경 마이크)</span>
             </label>
             <p className="muted small">
-              안경 마이크에 대고 <b>"3745 완료"</b>, <b>"3745 취소"</b>, <b>"3745 임신"</b>, <b>"9104 임신"</b>,
-              <b>"다음 페이지"</b>, <b>"방금 삭제"</b>, <b>"화면 숨겨"</b>, <b>"되돌리기"</b>처럼 말합니다. 모드 전환
-              없이 체크와 받아쓰기가 동시에 됩니다.
+              안경 마이크에 대고 <b>"3745 완료"</b>, <b>"3745 취소"</b>, {curFilter.example}, <b>"다음 페이지"</b>,{" "}
+              <b>"방금 삭제"</b>, <b>"화면 숨겨"</b>, <b>"되돌리기"</b>, <b>"받아쓰기 켜/꺼"</b>처럼 말합니다. 받아쓰기 신호
+              필터는 받아쓰기 카드 위 칩에서 1탭으로 바꿉니다.
             </p>
             <label className="switch">
               <input
@@ -676,7 +728,7 @@ export function App() {
       <section className="card help">
         <h2>안경 화면 (한 화면에 체크 + 받아쓰기)</h2>
         <ul>
-          <li>머리글 1줄: <b>✓완료/전체 · ✎메모수</b></li>
+          <li>머리글 1줄: <b>✓완료/전체 · ✎메모수 · 🎙대기|자동|전체|꺼짐</b></li>
           <li>둘 다 있으면 위쪽 체크리스트 3줄(현재 페이지) + 아래쪽 최신 받아쓰기 3줄(✎)</li>
           <li>체크리스트만 있으면 체크리스트 최대 6줄, 받아쓰기만 있으면 최신 받아쓰기 6줄</li>
           <li>새 문장이 들어오면 옛 줄은 위로 밀려나고 새 줄이 맨 아래에 바로 보입니다 (자동 스크롤)</li>
@@ -691,9 +743,24 @@ export function App() {
           <li>세 번 탭 → 첫 페이지 · 최신 받아쓰기로</li>
           <li>버튼이 있는 안경: 짧게 → 다음 페이지 / 길게 → 표시 전환</li>
         </ul>
-        <h2>음성 명령 (안경 마이크) — 항상 켜짐</h2>
+        <h2>음성 명령 (안경 마이크) — 받아쓰기 신호 3종</h2>
         <ul>
-          <li>"3745 완료" / "3745 체크" → 3745 항목 체크 + 받아쓰기 한 줄("3745 완료")</li>
+          <li>
+            <b>호출어 "기록/메모"</b> (기본): <b>"기록 3745 1624"</b> / <b>"메모 9104 임신"</b>처럼 호출어로 시작한 말만
+            받아씀 (앞의 호출어·구두점은 지움). 그 외 잡담은 무시.
+          </li>
+          <li>
+            <b>개체·축산 자동</b>: 3–4자리 개체번호나 현장 말(임신·공태·무발정·피지·재감정·수정·유산·분만·치료·주사·난포·황체·sf·f)이
+            들어간 말만 받아씀.
+          </li>
+          <li>
+            <b>전부</b>: 말한 모든 최종 발화를 받아씀.
+          </li>
+          <li>
+            <b>"받아쓰기 켜"</b> / <b>"마이크 켜"</b> · <b>"받아쓰기 꺼"</b> / <b>"마이크 꺼"</b> — 받아쓰기 ON/OFF (필터와
+            무관하게 항상 동작, 메모에 안 쌓임)
+          </li>
+          <li>"3745 완료" / "3745 체크" → 3745 항목 체크 + 받아쓰기 한 줄("3745 완료") — 호출어 없이, 필터 무관</li>
           <li>"3745 취소" / "3745 해제" → 체크 해제 (받아쓰기에는 안 남음)</li>
           <li>"3745 1624" / "3745 임신" → 받아쓰기 한 줄 추가 + 3745 미완료 항목 자동 체크</li>
           <li>"9104 임신" / "4496 1646 sf" / "1234 공태 피지" → 받아쓰기 한 줄 (자동 스크롤)</li>
