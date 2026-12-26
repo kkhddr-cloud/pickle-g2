@@ -32,6 +32,8 @@ export interface Settings {
   autoPin: boolean
   /** Listen to phone notifications at all. */
   listen: boolean
+  /** Use the glasses microphone (Korean voice commands) to check / undo / move pages. */
+  voiceControl: boolean
 }
 
 export interface DisplayDiagnostics {
@@ -63,6 +65,8 @@ export interface AppState {
   /** Computed by the background before it is sent to / loaded by the UI. */
   pages: number
   pageSize: number
+  /** Last recognized voice command feedback (one line for the UI). */
+  lastVoice?: string
   /** One-line human-readable glasses display status for the UI badge. */
   displayDebug?: string
   /** Structured detail behind displayDebug (capabilities + last render result). */

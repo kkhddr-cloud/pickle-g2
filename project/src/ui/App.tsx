@@ -168,6 +168,14 @@ export function App() {
             {s.page + 1}/{pages}쪽 · ✓ {done}/{total}
           </span>
         </div>
+        <div className={`voice-line ${s.settings.voiceControl ? "" : "off"}`}>
+          <span className="mic">🎤</span>
+          <span className="voice-text">
+            {s.settings.voiceControl
+              ? s.lastVoice || '말해보세요: "3745 완료" · "3745 취소" · "다음 페이지"'
+              : "음성 체크 꺼짐 (설정에서 켜기)"}
+          </span>
+        </div>
       </header>
 
       {error ? <div className="error">오류: {error}</div> : null}
@@ -332,6 +340,18 @@ export function App() {
             <label className="switch">
               <input
                 type="checkbox"
+                checked={s.settings.voiceControl}
+                onChange={(e) => updateSettings({voiceControl: e.target.checked})}
+              />
+              <span>음성 체크 (안경 마이크)</span>
+            </label>
+            <p className="muted small">
+              안경 마이크에 대고 <b>"3745 완료"</b>, <b>"3745 취소"</b>, <b>"다음 페이지"</b>, <b>"화면 숨겨"</b>,
+              <b>"되돌리기"</b>처럼 말합니다.
+            </p>
+            <label className="switch">
+              <input
+                type="checkbox"
                 checked={s.settings.listen}
                 onChange={(e) => updateSettings({listen: e.target.checked})}
               />
@@ -430,6 +450,15 @@ export function App() {
           <li>길게 누르기 → 안경 화면 표시 ↔ 숨김</li>
           <li>세 번 탭 → 첫 페이지로</li>
           <li>버튼이 있는 안경: 짧게 → 다음 페이지 / 길게 → 표시 전환</li>
+        </ul>
+        <h2>음성 명령 (안경 마이크)</h2>
+        <ul>
+          <li>"3745 완료" → 3745 항목 체크 ("체크", "끝", "됐어", "오케이", "확인"도 같은 뜻)</li>
+          <li>"3745 3746 완료" → 여러 개 한 번에 체크</li>
+          <li>"3745 취소" → 체크 해제 ("해제", "되돌려", "아니"도 같은 뜻)</li>
+          <li>"다음 페이지" / "이전 페이지" → 쪽 이동 ("다음 쪽", "이전 쪽")</li>
+          <li>"화면 숨겨" / "화면 켜" → 안경 화면 숨김 / 표시</li>
+          <li>"되돌리기" / "방금 취소" → 방금 체크한 항목 되돌리기</li>
         </ul>
         <p className="muted small">
           안경 화면은 시간이 지나도 사라지지 않고, 다른 앱이 화면을 가져가면 2초 뒤 다시 띄웁니다.

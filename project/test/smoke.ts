@@ -152,6 +152,128 @@ async function main() {
   lines = board(fake).lines
   assert.equal(lines.length, 5, "header + 4 items on page 2")
 
+  // 4b) Voice commands through the glasses mic (session.transcription.on).
+  //     v1.0.2: "3745 완료" / "3745 취소" / "다음 페이지" …
+  const voiceList = [
+    "0612 수정",
+    "0231 낭종",
+    "0455 감정",
+    "3745 낭종",
+    "3746 검진",
+    "0111 추가",
+    "0222 추가",
+    "0333 추가",
+    "여성일 마무리",
+  ].join("\n")
+  st = (await fake.request("setText", {text: voiceList, title: "여성일"})) as AppState
+  assert.equal(st.items.length, 9)
+  assert.equal(st.pages, 2)
+  assert.equal(st.page, 0)
+  assert.equal(st.settings.voiceControl, true, "voice control defaults on")
+
+  // Interim (isFinal:false) transcripts are ignored.
+  fake.hear("0612 완료", false)
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[0]?.done, false, "interim result ignored")
+
+  // "0612 완료" → check; glasses redraw with ✓ and lastVoice shows feedback.
+  rendersBefore = renderCalls(fake).length
+  fake.hear("0612 완료")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[0]?.done, true, "voice 완료 checks the matching number")
+  assert.equal(st.items[1]?.done, false, "other items untouched")
+  assert.ok(renderCalls(fake).length > rendersBefore, "voice command re-renders glasses")
+  assert.equal(board(fake).lines[1], "✓ 0612 수정")
+  assert.match(st.lastVoice || "", /0612 수정/, "lastVoice feedback reflects the command")
+
+  // Spaced digits "3 7 4 5" and Korean digit names "영 이 삼 일" normalize.
+  fake.hear("3 7 4 5 완료")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[3]?.done, true, "\"3 7 4 5 완료\" → 3745")
+
+  fake.hear("영 이 삼 일 완료")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[1]?.done, true, "Korean digit names → 0231")
+
+  // Several numbers in one sentence.
+  fake.hear("0455 3746 오케이")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[2]?.done, true, "multi-number 1")
+  assert.equal(st.items[4]?.done, true, "multi-number 2")
+
+  // "해제" unchecks; leading zeros may be dropped by STT ("231" ↔ 0231).
+  fake.hear("0612 해제")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[0]?.done, false, "해제 unchecks")
+
+  fake.hear("231 취소")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[1]?.done, false, "\"231 취소\" matches 0231")
+
+  // A number with no check/undo keyword does nothing.
+  fake.hear("3745")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[3]?.done, true, "number without keyword changes nothing")
+
+  // Item text (no number) matching: "여성일 마무리 완료".
+  fake.hear("여성일 마무리 완료")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[8]?.done, true, "item text match checks it")
+
+  // Page / screen voice commands.
+  fake.hear("다음 페이지")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.page, 1, "\"다음 페이지\" → next page")
+  assert.match(board(fake).lines[0] as string, /2\/2/, "glasses show page 2")
+
+  fake.hear("이전 쪽")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.page, 0, "\"이전 쪽\" → previous page")
+
+  // "되돌리기" undoes the last check (여성일 마무리).
+  fake.hear("되돌리기")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[8]?.done, false, "\"되돌리기\" undoes the last check")
+
+  fake.hear("화면 숨겨")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.visible, false, "\"화면 숨겨\" hides the display")
+  assert.deepEqual(lastFrame(fake), [], "hidden → clear frame")
+
+  fake.hear("화면 켜")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.visible, true, "\"화면 켜\" shows again")
+  assert.equal(lastFrame(fake)[0]?.id, "board")
+
+  // Voice control off → commands ignored; on again → works.
+  st = (await fake.request("setSettings", {settings: {...st.settings, voiceControl: false}})) as AppState
+  assert.equal(st.settings.voiceControl, false)
+  fake.hear("0111 완료")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[5]?.done, false, "voice off → ignored")
+
+  st = (await fake.request("setSettings", {settings: {...st.settings, voiceControl: true}})) as AppState
+  assert.equal(st.settings.voiceControl, true)
+  fake.hear("0111 완료")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.items[5]?.done, true, "voice on again → works")
+
   // 5) Long press hides the glasses; long press again shows.
   fake.emit(fake.session.input.onTouch, {kind: "long_press"})
   await fake.settled(20)

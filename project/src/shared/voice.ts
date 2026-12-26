@@ -1,0 +1,178 @@
+/**
+ * Korean voice commands for the glasses checklist.
+ *
+ * Runs in the background JSContext (bare JS engine — no DOM, no Node APIs),
+ * so this file sticks to plain ECMAScript.
+ *
+ * Examples:
+ *   "3745 완료"        → check the item whose number is 3745
+ *   "3745 취소"        → uncheck it
+ *   "0612 0624 완료"   → check both (several numbers in one sentence)
+ *   "삼 칠 사 오 완료"  → Korean digit names → 3745
+ *   "다음 페이지"       → next page
+ *   "이전 쪽"          → previous page
+ *   "화면 숨겨" / "화면 켜"
+ *   "되돌리기" / "방금 취소" → undo the last check
+ */
+
+export type VoiceAction = "nextPage" | "prevPage" | "show" | "hide" | "undoLast"
+export type VoiceIntent = "done" | "undo"
+
+export interface VoiceResult {
+  /** Digit groups (3–4 digits) heard in the sentence. */
+  numbers: string[]
+  /** "done" (완료/체크/…) or "undo" (취소/해제/…), if any keyword was heard. */
+  intent: VoiceIntent | null
+  /** Indices of `items` matched by number or by item text. */
+  itemIndexes: number[]
+  /** Page / screen / undo command, if any. */
+  action: VoiceAction | null
+}
+
+// Korean names of digits — speech recognition sometimes returns these instead of numerals.
+const DIGIT_WORDS: Record<string, string> = {
+  공: "0",
+  영: "0",
+  일: "1",
+  이: "2",
+  삼: "3",
+  사: "4",
+  오: "5",
+  육: "6",
+  륙: "6",
+  칠: "7",
+  팔: "8",
+  구: "9",
+}
+
+// A run of 3+ Korean digit names (e.g. "삼칠사오", "영 일 영 사") → digits.
+const KO_DIGIT_RUN = /(?:[공영일이삼사오육륙칠팔구]\s*){3,}/g
+
+const DONE_WORDS = ["완료", "체크", "채크", "끝", "됐어", "됐다", "됬어", "오케이", "오케", "확인"]
+const UNDO_WORDS = ["취소", "해제", "되돌려", "아니"]
+
+const NEXT_PHRASES = ["다음페이지", "다음쪽"]
+const PREV_PHRASES = ["이전페이지", "이전쪽"]
+const HIDE_PHRASES = ["화면숨겨", "화면꺼", "화면가려"]
+const SHOW_PHRASES = ["화면켜", "화면보여", "화면표시"]
+const UNDO_LAST_PHRASES = ["되돌리기", "방금취소"]
+
+function convertKoreanDigits(t: string): string {
+  return t.replace(KO_DIGIT_RUN, (run) => {
+    let out = ""
+    for (const ch of run) {
+      const d = DIGIT_WORDS[ch]
+      if (d) out += d
+    }
+    return out
+  })
+}
+
+/** "3 7 4 5" → "3745" (only consecutive single-digit tokens are joined). */
+function mergeSpacedDigits(t: string): string {
+  const toks = t.split(/\s+/).filter(Boolean)
+  const out: string[] = []
+  let run = ""
+  const flush = (): void => {
+    if (run) {
+      out.push(run)
+      run = ""
+    }
+  }
+  for (const tok of toks) {
+    if (/^\d$/.test(tok)) {
+      run += tok
+      continue
+    }
+    flush()
+    out.push(tok)
+  }
+  flush()
+  return out.join(" ")
+}
+
+function extractNumbers(t: string): string[] {
+  const out: string[] = []
+  const re = /\d+/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(t))) {
+    const n = m[0]
+    if (n.length >= 3 && n.length <= 4 && out.indexOf(n) === -1) out.push(n)
+  }
+  return out
+}
+
+function stripZeros(n: string): string {
+  return n.replace(/^0+(?=\d)/, "")
+}
+
+function itemNumbers(text: string): string[] {
+  return extractNumbers(text)
+}
+
+function compactOf(raw: string): {compact: string; spaced: string} {
+  let t = (raw || "").normalize("NFKC").toLowerCase()
+  // Drop punctuation so "3, 7, 4, 5." and "완료!" behave like plain words.
+  t = t.replace(/[.,!?~·"'`…:;()\[\]{}<>]/g, " ")
+  t = convertKoreanDigits(t)
+  t = mergeSpacedDigits(t)
+  t = t.replace(/됬/g, "됐")
+  const compact = t.replace(/\s+/g, "")
+  return {compact, spaced: t}
+}
+
+function hasAny(compact: string, words: string[]): boolean {
+  for (const w of words) {
+    if (w && compact.indexOf(w) !== -1) return true
+  }
+  return false
+}
+
+/** Normalize one utterance (exposed for tests). */
+export function normalizeSpeech(raw: string): {compact: string; numbers: string[]} {
+  const {compact, spaced} = compactOf(raw)
+  return {compact, numbers: extractNumbers(spaced)}
+}
+
+export function parseVoice(raw: string, items: Array<{text: string}>): VoiceResult {
+  const {compact, spaced} = compactOf(raw)
+  const numbers = extractNumbers(spaced)
+
+  let action: VoiceAction | null = null
+  if (hasAny(compact, NEXT_PHRASES)) action = "nextPage"
+  else if (hasAny(compact, PREV_PHRASES)) action = "prevPage"
+  else if (hasAny(compact, UNDO_LAST_PHRASES)) action = "undoLast"
+  else if (hasAny(compact, HIDE_PHRASES)) action = "hide"
+  else if (hasAny(compact, SHOW_PHRASES)) action = "show"
+
+  let intent: VoiceIntent | null = null
+  if (hasAny(compact, UNDO_WORDS)) intent = "undo"
+  else if (hasAny(compact, DONE_WORDS)) intent = "done"
+
+  const itemIndexes: number[] = []
+  if (intent) {
+    // 1) by number: exact digits first, then leading-zero-insensitive ("612" ↔ "0612").
+    if (numbers.length > 0) {
+      for (let i = 0; i < items.length; i++) {
+        const nums = itemNumbers(items[i].text)
+        if (nums.some((n) => numbers.indexOf(n) !== -1)) itemIndexes.push(i)
+      }
+      if (itemIndexes.length === 0) {
+        const loose = numbers.map(stripZeros)
+        for (let i = 0; i < items.length; i++) {
+          const nums = itemNumbers(items[i].text).map(stripZeros)
+          if (nums.some((n) => loose.indexOf(n) !== -1)) itemIndexes.push(i)
+        }
+      }
+    }
+    // 2) by item text (no number matched): the sentence contains the item's text.
+    if (itemIndexes.length === 0) {
+      for (let i = 0; i < items.length; i++) {
+        const t = items[i].text.replace(/\s+/g, "").toLowerCase()
+        if (t.length >= 2 && compact.indexOf(t) !== -1) itemIndexes.push(i)
+      }
+    }
+  }
+
+  return {numbers, intent, itemIndexes, action}
+}

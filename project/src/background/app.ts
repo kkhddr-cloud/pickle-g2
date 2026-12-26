@@ -13,9 +13,10 @@
  * ECMAScript + the documented session.* modules are used here.
  */
 
-import type {PhoneNotificationData, RenderElement, RenderResult, TypedMiniappSession} from "@mentra/miniapp/background"
+import type {PhoneNotificationData, RenderElement, RenderResult, TranscriptionData, TypedMiniappSession} from "@mentra/miniapp/background"
 import type {AppState, Channels, ChecklistItem, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
+import {parseVoice} from "../shared/voice"
 
 const STORAGE_KEY = "pickleG2.state.v1"
 const MAX_NOTIFICATIONS = 30
@@ -25,6 +26,7 @@ const DEFAULT_SETTINGS: Settings = {
   apps: ["Pickle", "피클"],
   autoPin: true,
   listen: true,
+  voiceControl: true,
 }
 
 function defaultSettings(): Settings {
@@ -33,6 +35,7 @@ function defaultSettings(): Settings {
     apps: [...DEFAULT_SETTINGS.apps],
     autoPin: DEFAULT_SETTINGS.autoPin,
     listen: DEFAULT_SETTINGS.listen,
+    voiceControl: DEFAULT_SETTINGS.voiceControl,
   }
 }
 
@@ -323,6 +326,7 @@ function sanitizeSettings(value: unknown): Settings {
     apps: sanitizeStringList(v.apps, DEFAULT_SETTINGS.apps),
     autoPin: typeof v.autoPin === "boolean" ? v.autoPin : DEFAULT_SETTINGS.autoPin,
     listen: typeof v.listen === "boolean" ? v.listen : DEFAULT_SETTINGS.listen,
+    voiceControl: typeof v.voiceControl === "boolean" ? v.voiceControl : DEFAULT_SETTINGS.voiceControl,
   }
 }
 
@@ -465,6 +469,115 @@ function toggleVisible(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Voice commands (glasses microphone → session.transcription)
+// ---------------------------------------------------------------------------
+
+let voiceUnsub: (() => void) | null = null
+
+function shortLabel(text: string): string {
+  const t = text.trim()
+  return t.length > 14 ? `${t.slice(0, 14)}…` : t
+}
+
+async function handleTranscription(data: TranscriptionData): Promise<void> {
+  await stateReady
+  if (!data || data.isFinal === false) return
+  if (!state.settings.voiceControl) return
+  if (state.items.length === 0) return
+  const spoken = (data.text || "").trim()
+  if (!spoken) return
+
+  const res = parseVoice(spoken, state.items)
+  const parts: string[] = []
+  let changed = false
+
+  if (res.itemIndexes.length > 0 && res.intent) {
+    const want = res.intent === "done"
+    const labels: string[] = []
+    let toggled = 0
+    for (const idx of res.itemIndexes) {
+      const it = state.items[idx]
+      if (!it) continue
+      labels.push(shortLabel(it.text))
+      if (it.done !== want) {
+        it.done = want
+        toggled += 1
+        changed = true
+      }
+      if (want) state.lastChecked = {id: it.id, at: Date.now()}
+      else if (state.lastChecked && state.lastChecked.id === it.id) state.lastChecked = null
+    }
+    if (labels.length > 0) {
+      if (toggled === 0 && want) parts.push(`${labels.join(", ")} 이미 ✓`)
+      else parts.push(`${labels.join(", ")} ${want ? "✓" : "□"}`)
+    }
+  }
+
+  if (res.action === "nextPage" || res.action === "prevPage") {
+    const pages = pageCount()
+    if (pages > 1) {
+      const prev = state.page
+      if (res.action === "nextPage") state.page = (state.page + 1) % pages
+      else state.page = (state.page - 1 + pages) % pages
+      if (state.page !== prev) {
+        changed = true
+        parts.push(`${res.action === "nextPage" ? "다음" : "이전"} 페이지 ${state.page + 1}/${pages}`)
+      }
+    }
+  } else if (res.action === "hide") {
+    if (state.visible) {
+      state.visible = false
+      changed = true
+    }
+    parts.push("화면 숨김")
+  } else if (res.action === "show") {
+    if (!state.visible) {
+      state.visible = true
+      retryCount = 0
+      changed = true
+    }
+    parts.push("화면 표시")
+  } else if (res.action === "undoLast") {
+    const last = state.lastChecked
+    const it = last ? state.items.find((x) => x.id === last.id) : undefined
+    if (it && it.done) {
+      it.done = false
+      state.lastChecked = null
+      changed = true
+      parts.push(`방금 체크 되돌리기: ${shortLabel(it.text)}`)
+    }
+  }
+
+  if (parts.length === 0) return
+  state.lastVoice = parts.join(" · ").slice(0, 120)
+  await sync(changed)
+}
+
+/** Subscribe to the glasses mic only while voice control is on. */
+function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
+  const want = state.settings.voiceControl === true
+  if (want && !voiceUnsub) {
+    try {
+      voiceUnsub = s.transcription.on((data) => {
+        void handleTranscription(data).catch((err) => {
+          console.warn("[pickle-g2] voice command failed", err)
+        })
+      })
+    } catch (err) {
+      console.warn("[pickle-g2] voice subscription failed", err)
+      voiceUnsub = null
+    }
+  } else if (!want && voiceUnsub) {
+    try {
+      voiceUnsub()
+    } catch {
+      // already torn down
+    }
+    voiceUnsub = null
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------
 
@@ -595,6 +708,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
   s.ui.handle("setSettings", async ({settings}) => {
     await stateReady
     state.settings = sanitizeSettings(settings)
+    updateVoiceSubscription(s)
     return sync(false)
   })
 
@@ -668,6 +782,7 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   stateReady = loadState(s)
   await stateReady
   clampPage()
+  updateVoiceSubscription(s)
   await renderGlasses()
 }
 
