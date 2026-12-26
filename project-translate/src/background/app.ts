@@ -1,10 +1,17 @@
 /**
  * 피클 G2 실시간 번역 — background layer (always-on JSContext).
  *
- *  - Subscribes to the cloud's live translation stream
- *    (session.translation.to / fromTo) for the chosen language pair.
- *  - Streams interim results (`isFinal: false`) to the Even Realities G2
- *    display as they arrive, and keeps finalized lines in a history.
+ *  - Dual engine:
+ *      1) the cloud's live translation stream (session.translation.to / fromTo)
+ *         for the chosen language pair, used first whenever it delivers a
+ *         real translation (different from the source text);
+ *      2) a direct fallback: session.transcription.on(...) (or forLanguage)
+ *         feeds the spoken sentence and, when the translation stream is silent
+ *         or just passes the original through, the sentence is translated with
+ *         `fetch` (Google translate gtx endpoint, MyMemory as fallback).
+ *  - Streams interim results (`isFinal: false`, 450ms debounce → live subtitle)
+ *    to the Even Realities G2 display as they arrive, and keeps finalized
+ *    lines in a history (duplicate sentences suppressed).
  *  - The glasses get ONE text element (id "tr") that shows the recent final
  *    lines plus the line being streamed right now; `textWindow: "end"` keeps
  *    the newest text at the bottom of the box.
@@ -13,12 +20,13 @@
  *  - Talks to the on-demand UI WebView over `session.ui` (typed channels).
  *
  * Background runtime is a bare JS engine: no DOM, no Node APIs. Only
- * ECMAScript + the documented session.* modules are used here.
+ * ECMAScript + the documented session.* modules + global fetch are used here.
  */
 
 import type {
   RenderElement,
   RenderResult,
+  TranscriptionData,
   TranscriptionLanguage,
   TranslationData,
   TypedMiniappSession,
@@ -27,6 +35,7 @@ import type {
   AppState,
   Channels,
   DisplayDiagnostics,
+  ReceiveSource,
   Settings,
   SourceLang,
   TargetLang,
@@ -38,11 +47,23 @@ const MAX_HISTORY = 100
 /** How many finalized lines the glasses board keeps room for. */
 const GLASS_BLOCKS = 4
 
+/** Interim transcription debounce before a direct translation call (ms). */
+const INTERIM_DEBOUNCE_MS = 450
+/** Per-request timeout for the direct translation APIs (ms). */
+const DIRECT_TIMEOUT_MS = 3000
+/** Reuse a direct translation result for the same sentence within this window. */
+const DIRECT_CACHE_TTL_MS = 15000
+/** The same sentence seen again within this window is the same utterance → skip. */
+const DEDUPE_WINDOW_MS = 8000
+/** While the translation stream keeps delivering real translations, skip the direct engine. */
+const GENUINE_HEALTH_MS = 6000
+
 const DEFAULT_SETTINGS: Settings = {
   sourceLang: "auto",
   targetLang: "ko",
   showOriginal: true,
   paused: false,
+  keepEnglishRaw: false,
 }
 
 /** Settings code → canonical BCP-47 tag the SDK validates and the cloud streams on. */
@@ -79,6 +100,7 @@ function freshState(): AppState {
     liveLine: "",
     liveOriginal: "",
     subscription: "",
+    lastSource: "",
     updatedAt: Date.now(),
   }
 }
@@ -413,6 +435,7 @@ function sanitizeSettings(value: unknown): Settings {
     targetLang,
     showOriginal: typeof v.showOriginal === "boolean" ? v.showOriginal : DEFAULT_SETTINGS.showOriginal,
     paused: typeof v.paused === "boolean" ? v.paused : DEFAULT_SETTINGS.paused,
+    keepEnglishRaw: typeof v.keepEnglishRaw === "boolean" ? v.keepEnglishRaw : DEFAULT_SETTINGS.keepEnglishRaw,
   }
 }
 
@@ -448,6 +471,7 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       liveLine: "",
       liveOriginal: "",
       subscription: "",
+      lastSource: "",
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
     }
   } catch (err) {
@@ -457,10 +481,229 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Translation subscription (session.translation)
+// Language detection & text helpers (used by the direct engine)
+// ---------------------------------------------------------------------------
+
+/**
+ * Rough script-based language guess — enough to tell whether a sentence is
+ * already in the target language (skip translation) or is English
+ * (keepEnglishRaw) without an extra API call.
+ */
+function detectScript(text: string): "" | "ko" | "ja" | "zh" | "en" | "es" {
+  let hangul = 0
+  let kana = 0
+  let cjk = 0
+  let latin = 0
+  let esMark = 0
+  for (const ch of text || "") {
+    const code = ch.codePointAt(0) || 0
+    if ((code >= 0xac00 && code <= 0xd7a3) || (code >= 0x1100 && code <= 0x11ff) || (code >= 0x3130 && code <= 0x318f)) {
+      hangul++
+    } else if (code >= 0x3040 && code <= 0x30ff) {
+      kana++
+    } else if (code >= 0x4e00 && code <= 0x9fff) {
+      cjk++
+    } else if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+      latin++
+    } else if (code === 0xf1 || code === 0xd1 || "áéíóúüñ¿¡".includes(ch.toLowerCase())) {
+      esMark++
+    }
+  }
+  if (hangul > 0 && hangul >= kana && hangul >= cjk) return "ko"
+  if (kana > 0) return "ja"
+  if (cjk > 0) return "zh"
+  if (latin > 0) return esMark > 0 ? "es" : "en"
+  return ""
+}
+
+function baseLang(code: string): string {
+  const c = (code || "").split("-")[0].toLowerCase()
+  return c === "ko" || c === "en" || c === "ja" || c === "zh" || c === "es" ? c : ""
+}
+
+function isAlreadyTargetLang(text: string, target: TargetLang): boolean {
+  const lang = detectScript(text)
+  if (!lang) return false
+  return lang === target
+}
+
+/** Show the sentence as-is (no translation call): already the target language, or English with keepEnglishRaw. */
+function shouldKeepRaw(text: string, settings: Settings): boolean {
+  if (isAlreadyTargetLang(text, settings.targetLang)) return true
+  if (settings.keepEnglishRaw && settings.targetLang !== "en" && detectScript(text) === "en") return true
+  return false
+}
+
+/** Lowercased, punctuation/space-free comparison key. */
+function normalizeText(text: string): string {
+  return (text || "")
+    .toLowerCase()
+    .replace(/[\s.,!?;:'"~…·\-()[\]{}“”‘’]/g, "")
+}
+
+/** BCP-47-ish wire tag for a history line. */
+function wireTagFor(language: string, text: string): string {
+  const base = baseLang(language)
+  if (base) return LANG_TAG[base as Exclude<SourceLang, "auto">]
+  if (language) return language
+  const detected = detectScript(text)
+  if (detected) return LANG_TAG[detected]
+  return state.settings.sourceLang !== "auto" ? LANG_TAG[state.settings.sourceLang] : ""
+}
+
+// ---------------------------------------------------------------------------
+// Direct translation engine (fetch → Google gtx, MyMemory fallback)
+// ---------------------------------------------------------------------------
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout after ${ms}ms`)), ms)
+    p.then(
+      (v) => {
+        clearTimeout(timer)
+        resolve(v)
+      },
+      (e) => {
+        clearTimeout(timer)
+        reject(e)
+      },
+    )
+  })
+}
+
+function apiTargetCode(target: TargetLang): string {
+  return target === "zh" ? "zh-CN" : target
+}
+
+async function readJson(res: Response): Promise<unknown> {
+  if (!res || typeof (res as Response).json !== "function") throw new Error("no response body")
+  if (res.ok === false) throw new Error(`http ${res.status}`)
+  return withTimeout(res.json() as Promise<unknown>, DIRECT_TIMEOUT_MS)
+}
+
+/** Google translate gtx endpoint: `data[0].map(x => x[0]).join("")`. */
+async function translateViaGoogle(text: string, sl: string, tl: string): Promise<string> {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sl}&tl=${tl}&dt=t&q=${encodeURIComponent(text)}`
+  const res = await withTimeout(fetch(url), DIRECT_TIMEOUT_MS)
+  const data = await readJson(res)
+  const rows = Array.isArray(data) && Array.isArray((data as unknown[])[0]) ? ((data as unknown[])[0] as unknown[]) : []
+  const out = rows.map((x) => (Array.isArray(x) && typeof x[0] === "string" ? (x[0] as string) : "")).join("").trim()
+  if (!out) throw new Error("google: empty result")
+  return out
+}
+
+/** MyMemory fallback → `responseData.translatedText`. */
+async function translateViaMyMemory(text: string, sl: string, tl: string): Promise<string> {
+  const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${sl}|${tl}`
+  const res = await withTimeout(fetch(url), DIRECT_TIMEOUT_MS)
+  const data = (await readJson(res)) as {responseData?: {translatedText?: string}} | null
+  const out = (data?.responseData?.translatedText || "").trim()
+  if (!out) throw new Error("mymemory: empty result")
+  return out
+}
+
+async function translateDirectText(text: string): Promise<string> {
+  const st = state.settings
+  const tl = apiTargetCode(st.targetLang)
+  const detected = detectScript(text)
+  const googleSl = st.sourceLang === "auto" ? "auto" : st.sourceLang
+  const mySl = st.sourceLang === "auto" ? detected || "en" : st.sourceLang
+
+  try {
+    return await translateViaGoogle(text, googleSl, tl)
+  } catch (err) {
+    console.warn("[pickle-translate] google translate failed, trying MyMemory", err)
+  }
+  return translateViaMyMemory(text, mySl, tl)
+}
+
+const directCache = new Map<string, {translated: string; ts: number}>()
+const directInFlight = new Map<string, Promise<string>>()
+
+function directCacheKey(text: string): string {
+  const st = state.settings
+  return `${st.sourceLang}>${st.targetLang}|${normalizeText(text)}`
+}
+
+function trimDirectCache(): void {
+  if (directCache.size <= 60) return
+  const entries = [...directCache.entries()].sort((a, b) => a[1].ts - b[1].ts)
+  for (let i = 0; i < entries.length - 60; i++) directCache.delete(entries[i][0])
+}
+
+/** Translate one sentence with the direct engine, reusing recent results for the same text. */
+function translateDirectCached(text: string): Promise<string> {
+  const key = directCacheKey(text)
+  const hit = directCache.get(key)
+  if (hit && Date.now() - hit.ts <= DIRECT_CACHE_TTL_MS) return Promise.resolve(hit.translated)
+  if (hit) directCache.delete(key)
+  const inFlight = directInFlight.get(key)
+  if (inFlight) return inFlight
+
+  const p = translateDirectText(text)
+    .then((translated) => {
+      directCache.set(key, {translated, ts: Date.now()})
+      trimDirectCache()
+      return translated
+    })
+    .finally(() => {
+      directInFlight.delete(key)
+    })
+  directInFlight.set(key, p)
+  return p
+}
+
+// ---------------------------------------------------------------------------
+// Engine bookkeeping: recent finals (dedupe), interim debounce
+// ---------------------------------------------------------------------------
+
+interface RecentFinal {
+  id: string
+  key: string
+  source: "translation" | "direct"
+  ts: number
+  utteranceId?: string
+}
+
+let recentFinals: RecentFinal[] = []
+let lastGenuineAt = 0
+let interimTimer: ReturnType<typeof setTimeout> | null = null
+let pendingInterim: {text: string; language: string; keepRaw: boolean; epoch: number; seq: number} | null = null
+let interimSeq = 0
+/** Bumped on pause / settings change / clear so stale in-flight results are dropped. */
+let engineEpoch = 0
+
+function pruneRecentFinals(now = Date.now()): void {
+  recentFinals = recentFinals.filter(
+    (r) => now - r.ts <= DEDUPE_WINDOW_MS && state.history.some((h) => h.id === r.id),
+  )
+  if (recentFinals.length > 30) recentFinals = recentFinals.slice(-30)
+}
+
+function findRecentFinal(key: string, utteranceId: string | undefined, now: number): RecentFinal | undefined {
+  pruneRecentFinals(now)
+  if (utteranceId) {
+    const byUtter = recentFinals.find((r) => r.utteranceId && r.utteranceId === utteranceId)
+    if (byUtter) return byUtter
+  }
+  return recentFinals.find((r) => r.key === key && now - r.ts <= DEDUPE_WINDOW_MS)
+}
+
+function cancelPendingInterim(): void {
+  if (interimTimer) {
+    clearTimeout(interimTimer)
+    interimTimer = null
+  }
+  pendingInterim = null
+  interimSeq++
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions: cloud translation stream + transcription (direct fallback)
 // ---------------------------------------------------------------------------
 
 let translationUnsub: (() => void) | null = null
+let transcriptionUnsub: (() => void) | null = null
 /** The pair currently subscribed on the wire, e.g. "auto>ko-KR" ("" = none). */
 let subscribedKey = ""
 
@@ -470,47 +713,74 @@ function wantedSubscriptionKey(): string {
   return `${st.sourceLang}>${LANG_TAG[st.targetLang]}`
 }
 
-function stopTranslation(): void {
-  if (translationUnsub) {
+function stopSubscriptions(): void {
+  for (const fn of [translationUnsub, transcriptionUnsub]) {
+    if (!fn) continue
     try {
-      translationUnsub()
+      fn()
     } catch {
       // already torn down
     }
-    translationUnsub = null
   }
+  translationUnsub = null
+  transcriptionUnsub = null
   subscribedKey = ""
+  lastGenuineAt = 0
+  engineEpoch += 1
+  cancelPendingInterim()
+  directInFlight.clear()
 }
 
 /**
- * Keep exactly one subscription alive: none while paused, `to(target)` when
- * the source language is auto-detected, `fromTo(source, target)` for a fixed
- * source. Settings changes re-subscribe.
+ * Keep the subscriptions alive together: none while paused; when the source
+ * language is auto-detected, `translation.to(target)` + `transcription.on(...)`;
+ * for a fixed source, `translation.fromTo(source, target)` +
+ * `transcription.forLanguage(source, ...)`. Settings changes re-subscribe.
  */
-function updateTranslationSubscription(s: TypedMiniappSession<Channels>): void {
+function updateSubscriptions(s: TypedMiniappSession<Channels>): void {
   const key = wantedSubscriptionKey()
   if (key === subscribedKey) return
-  stopTranslation()
+  stopSubscriptions()
   if (!key) return
 
   const st = state.settings
   const target = LANG_TAG[st.targetLang]
-  const handler = (data: TranslationData): void => {
+  const onTranslation = (data: TranslationData): void => {
     void handleTranslation(data).catch((err) => {
       console.warn("[pickle-translate] translation handler failed", err)
     })
   }
+  const onTranscription = (data: TranscriptionData): void => {
+    try {
+      handleTranscription(data)
+    } catch (err) {
+      console.warn("[pickle-translate] transcription handler failed", err)
+    }
+  }
+
+  let translationOk = false
+  let transcriptionOk = false
   try {
     translationUnsub =
       st.sourceLang === "auto"
-        ? s.translation.to(target, handler)
-        : s.translation.fromTo(LANG_TAG[st.sourceLang], target, handler)
-    subscribedKey = key
+        ? s.translation.to(target, onTranslation)
+        : s.translation.fromTo(LANG_TAG[st.sourceLang], target, onTranslation)
+    translationOk = true
   } catch (err) {
     console.warn("[pickle-translate] translation subscription failed", err)
     translationUnsub = null
-    subscribedKey = ""
   }
+  try {
+    transcriptionUnsub =
+      st.sourceLang === "auto"
+        ? s.transcription.on(onTranscription)
+        : s.transcription.forLanguage(LANG_TAG[st.sourceLang], onTranscription)
+    transcriptionOk = true
+  } catch (err) {
+    console.warn("[pickle-translate] transcription subscription failed", err)
+    transcriptionUnsub = null
+  }
+  subscribedKey = translationOk || transcriptionOk ? key : ""
 }
 
 function describeSubscription(): string {
@@ -520,6 +790,25 @@ function describeSubscription(): string {
   return `● 번역 중 · ${dir}`
 }
 
+function setReceiveSource(source: ReceiveSource): void {
+  state.lastSource = source
+}
+
+// ---------------------------------------------------------------------------
+// Translation stream handler (engine 1: the cloud's real translation)
+// ---------------------------------------------------------------------------
+
+/** A translation-stream result is real when it differs from the source text (not a passthrough). */
+function isGenuineTranslation(translated: string, original: string): boolean {
+  if (!translated) return false
+  if (original) {
+    if (normalizeText(translated) === normalizeText(original)) return false
+    return true
+  }
+  // No originalText from the provider: judge by whether the text is in the target language.
+  return isAlreadyTargetLang(translated, state.settings.targetLang)
+}
+
 async function handleTranslation(data: TranslationData): Promise<void> {
   await stateReady
   if (!data || state.settings.paused) return
@@ -527,32 +816,218 @@ async function handleTranslation(data: TranslationData): Promise<void> {
   const original = (data.originalText || "").trim()
   if (!translated && !original) return
 
+  if (!isGenuineTranslation(translated, original)) {
+    // The stream had nothing to translate (or passed the original through):
+    // run the transcription + direct fetch engine on the source sentence.
+    const sourceText = original || translated
+    await handleDirectText(sourceText, data.isFinal !== false, {
+      language: data.sourceLanguage || "",
+      utteranceId: data.utteranceId,
+    })
+    return
+  }
+
+  // Real translation from the cloud stream.
+  lastGenuineAt = Date.now()
+  cancelPendingInterim()
+
   if (data.isFinal === false) {
-    // Interim result → stream to the glasses as the line being spoken now.
     state.liveLine = translated
     state.liveOriginal = original
-    state.lastEvent = `듣는 중… ${shortLabel(translated || original)}`
+    setReceiveSource("translation")
+    state.lastEvent = `듣는 중… ${shortLabel(translated)}`
     await renderGlasses(true)
     return
   }
 
-  // Final result → into the history, live line cleared.
+  state.liveLine = ""
+  state.liveOriginal = ""
+  const now = Date.now()
+  const key = normalizeText(original || translated)
+  const utteranceId = typeof data.utteranceId === "string" && data.utteranceId ? data.utteranceId : undefined
+  pruneRecentFinals(now)
+  let dup = utteranceId ? recentFinals.find((r) => r.utteranceId === utteranceId) : undefined
+  if (!dup) dup = recentFinals.find((r) => r.key === key && now - r.ts <= DEDUPE_WINDOW_MS)
+  if (!dup && !original) {
+    // No originalText to match on: assume the last direct line from just now is this utterance.
+    const last = recentFinals[recentFinals.length - 1]
+    if (last && last.source === "direct" && now - last.ts <= 2500) dup = last
+  }
+
+  if (dup) {
+    const idx = state.history.findIndex((h) => h.id === dup!.id)
+    if (dup.source === "direct" && idx >= 0) {
+      // Prefer the real translation: upgrade the direct line in place.
+      const line = state.history[idx]
+      line.original = original
+      line.translated = translated
+      line.sourceLanguage = data.sourceLanguage || line.sourceLanguage
+      line.targetLanguage = data.targetLanguage || line.targetLanguage
+      dup.source = "translation"
+      dup.key = normalizeText(original || translated)
+      dup.ts = now
+      if (utteranceId) dup.utteranceId = utteranceId
+      setReceiveSource("translation")
+      state.lastEvent = `번역: ${shortLabel(translated)}`
+      await persist()
+      await renderGlasses(true)
+      return
+    }
+    // Same utterance arrived again on the stream → ignore.
+    setReceiveSource("translation")
+    await renderGlasses(true)
+    return
+  }
+
+  const entry: TranslationLine = {
+    id: newId("t"),
+    original,
+    translated,
+    sourceLanguage: typeof data.sourceLanguage === "string" ? data.sourceLanguage : "",
+    targetLanguage:
+      typeof data.targetLanguage === "string" && data.targetLanguage ? data.targetLanguage : LANG_TAG[state.settings.targetLang],
+    ts: now,
+  }
+  state.history.push(entry)
+  if (state.history.length > MAX_HISTORY) state.history = state.history.slice(state.history.length - MAX_HISTORY)
+  recentFinals.push({
+    id: entry.id,
+    key: normalizeText(original || translated),
+    source: "translation",
+    ts: now,
+    utteranceId,
+  })
+  setReceiveSource("translation")
+  state.lastEvent = `번역: ${shortLabel(entry.translated)}`
+  await persist()
+  await renderGlasses(true)
+}
+
+// ---------------------------------------------------------------------------
+// Transcription + direct translation engine (engine 2)
+// ---------------------------------------------------------------------------
+
+interface DirectOptions {
+  language?: string
+  utteranceId?: string
+}
+
+function handleTranscription(data: TranscriptionData): void {
+  if (!data || state.settings.paused) return
+  const text = (data.text || "").trim()
+  if (!text) return
+  const isFinal = data.isFinal === true
+  const now = Date.now()
+  // While the cloud translation stream is delivering real translations, it
+  // takes priority — skip the direct engine so nothing is duplicated.
+  if (lastGenuineAt > 0 && now - lastGenuineAt <= GENUINE_HEALTH_MS) return
+  void handleDirectText(text, isFinal, {language: data.language || ""}).catch((err) => {
+    console.warn("[pickle-translate] direct transcription handler failed", err)
+  })
+}
+
+async function runInterimTranslation(p: {
+  text: string
+  language: string
+  keepRaw: boolean
+  epoch: number
+  seq: number
+}): Promise<void> {
+  let translated = p.text
+  if (!p.keepRaw) {
+    try {
+      translated = await translateDirectCached(p.text)
+    } catch (err) {
+      console.warn("[pickle-translate] interim direct translation failed", err)
+      translated = p.text
+    }
+  }
+  if (p.epoch !== engineEpoch || p.seq !== interimSeq || state.settings.paused) return
+  const raw = p.keepRaw || translated === p.text
+  state.liveLine = translated
+  state.liveOriginal = raw ? "" : p.text
+  setReceiveSource("direct")
+  state.lastEvent = `듣는 중… ${shortLabel(translated)}`
+  await renderGlasses(true)
+}
+
+/**
+ * Handle one source-language sentence through the direct engine.
+ *  - interim (`isFinal: false`): 450ms debounce, then translate → live subtitle.
+ *  - final (`isFinal: true`): translate now → history (duplicate sentences skipped).
+ *  - sentences already in the target language, or English with keepEnglishRaw,
+ *    are shown raw with no translation call.
+ */
+async function handleDirectText(text: string, isFinal: boolean, opts: DirectOptions = {}): Promise<void> {
+  await stateReady
+  if (!text || state.settings.paused) return
+  const settings = state.settings
+  const epoch = engineEpoch
+  const keepRaw = shouldKeepRaw(text, settings)
+
+  if (!isFinal) {
+    const seq = ++interimSeq
+    pendingInterim = {text, language: opts.language || "", keepRaw, epoch, seq}
+    if (interimTimer) clearTimeout(interimTimer)
+    interimTimer = setTimeout(() => {
+      interimTimer = null
+      const p = pendingInterim
+      pendingInterim = null
+      if (!p) return
+      void runInterimTranslation(p)
+    }, INTERIM_DEBOUNCE_MS)
+    return
+  }
+
+  // Final → supersede any pending interim.
+  cancelPendingInterim()
+
+  const key = normalizeText(text)
+  if (!key) return
+  const now = Date.now()
+  const dup = findRecentFinal(key, opts.utteranceId, now)
+  if (dup) {
+    if (state.liveLine || state.liveOriginal) {
+      state.liveLine = ""
+      state.liveOriginal = ""
+      await renderGlasses(true)
+    }
+    return
+  }
+
+  let translated = text
+  let failed = false
+  if (!keepRaw) {
+    try {
+      translated = await translateDirectCached(text)
+    } catch (err) {
+      failed = true
+      translated = text
+      console.warn("[pickle-translate] direct translation failed", err)
+    }
+  }
+  if (epoch !== engineEpoch || state.settings.paused) return
+
+  const raw = keepRaw || translated === text
   state.liveLine = ""
   state.liveOriginal = ""
   const entry: TranslationLine = {
     id: newId("t"),
-    original,
-    translated: translated || original,
-    sourceLanguage: typeof data.sourceLanguage === "string" ? data.sourceLanguage : "",
-    targetLanguage:
-      typeof data.targetLanguage === "string" && data.targetLanguage
-        ? data.targetLanguage
-        : LANG_TAG[state.settings.targetLang],
+    original: raw ? "" : text,
+    translated: raw ? text : translated,
+    sourceLanguage: wireTagFor(opts.language || "", text),
+    targetLanguage: LANG_TAG[state.settings.targetLang],
     ts: Date.now(),
   }
   state.history.push(entry)
   if (state.history.length > MAX_HISTORY) state.history = state.history.slice(state.history.length - MAX_HISTORY)
-  state.lastEvent = `번역: ${shortLabel(entry.translated)}`
+  recentFinals.push({id: entry.id, key, source: "direct", ts: entry.ts, utteranceId: opts.utteranceId})
+  setReceiveSource("direct")
+  state.lastEvent = failed
+    ? `직접 번역 실패 — 원문 표시: ${shortLabel(text)}`
+    : raw
+      ? `원문 그대로: ${shortLabel(text)}`
+      : `직접 번역: ${shortLabel(entry.translated)}`
   await persist()
   await renderGlasses(true)
 }
@@ -570,7 +1045,7 @@ async function togglePaused(): Promise<AppState> {
   } else {
     state.lastEvent = "다시 듣는 중"
   }
-  if (session) updateTranslationSubscription(session)
+  if (session) updateSubscriptions(session)
   return sync(true)
 }
 
@@ -585,6 +1060,10 @@ async function clearHistory(): Promise<AppState> {
   state.history = []
   state.liveLine = ""
   state.liveOriginal = ""
+  state.lastSource = ""
+  recentFinals = []
+  cancelPendingInterim()
+  engineEpoch += 1
   state.lastEvent = had ? "기록을 비웠습니다" : "비울 기록이 없습니다"
   return sync(true)
 }
@@ -612,12 +1091,24 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
   s.ui.handle("setSettings", async ({settings}) => {
     await stateReady
     const wasPaused = state.settings.paused
-    state.settings = sanitizeSettings(settings)
+    const next = sanitizeSettings(settings)
+    const engineChanged =
+      next.sourceLang !== state.settings.sourceLang ||
+      next.targetLang !== state.settings.targetLang ||
+      next.keepEnglishRaw !== state.settings.keepEnglishRaw ||
+      next.paused !== state.settings.paused
+    state.settings = next
     if (state.settings.paused && !wasPaused) {
       state.liveLine = ""
       state.liveOriginal = ""
     }
-    updateTranslationSubscription(s)
+    if (engineChanged) {
+      directCache.clear()
+      cancelPendingInterim()
+      engineEpoch += 1
+      lastGenuineAt = 0
+    }
+    updateSubscriptions(s)
     return sync()
   })
 
@@ -688,7 +1179,10 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
 
   stateReady = loadState(s)
   await stateReady
-  updateTranslationSubscription(s)
+  // A (re)start is a fresh session: tear down anything left from the previous
+  // one so the subscriptions are registered on this session too.
+  stopSubscriptions()
+  updateSubscriptions(s)
   await renderGlasses()
 }
 

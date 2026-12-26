@@ -139,6 +139,8 @@ export function App() {
     s.lastEvent ||
     (paused ? "일시정지 중 — 다시 시작을 누르면 듣기 시작합니다" : '안경 보고 말하면 실시간으로 번역됩니다')
 
+  const sourceLabel = s.lastSource === "translation" ? "번역 스트림" : s.lastSource === "direct" ? "음성인식+직접번역" : "없음"
+
   return (
     <div className="app">
       <header className="topbar">
@@ -149,6 +151,12 @@ export function App() {
         </button>
         <div className="pills">
           <span className={`pill ${paused ? "off" : "on"}`}>{s.subscription || (paused ? "⏸ 일시정지" : "● 번역 중")}</span>
+          <span
+            className={`pill source ${s.lastSource === "translation" ? "stream" : s.lastSource === "direct" ? "direct" : "count"}`}
+            title="최근 문장을 어떤 엔진에서 받았는지"
+          >
+            최근 수신: {sourceLabel}
+          </span>
           <span className="pill count">기록 {history.length}줄</span>
         </div>
         <div className={`voice-line ${paused ? "off" : ""}`}>
@@ -174,9 +182,24 @@ export function App() {
             {settings.showOriginal ? "원문 함께 보기 ON" : "원문 함께 보기 OFF"}
           </button>
         </div>
+        <div className="big-actions">
+          <button
+            type="button"
+            className={`btn big ${settings.keepEnglishRaw ? "toggle-on" : "ghost"}`}
+            aria-pressed={settings.keepEnglishRaw}
+            onClick={() => updateSettings({keepEnglishRaw: !settings.keepEnglishRaw})}
+          >
+            {settings.keepEnglishRaw ? "영어는 원문 그대로 ON" : "영어는 원문 그대로 OFF"}
+          </button>
+        </div>
         <p className="muted small">
-          안경 마이크로 들리는 말을 번역해 안경 화면에 바로 띄웁니다. 안경에서 <b>한 번 탭</b> = 원문 함께 보기,{" "}
+          안경 마이크로 들리는 말을 번역해 안경 화면에 바로 띄웁니다. 번역 스트림이 원문만 보내면 음성인식 문장을 직접
+          번역해 채웁니다. 안경에서 <b>한 번 탭</b> = 원문 함께 보기,{" "}
           <b>길게 누르기</b> = 일시정지/재개, <b>두 번 탭</b> = 기록 비우기.
+        </p>
+        <p className="muted small">
+          <b>영어는 원문 그대로</b>를 켜면 영어 문장은 번역하지 않고 영어 원문 그대로 보여 줍니다(기본은 영어도 도착어로
+          번역).
         </p>
       </section>
 

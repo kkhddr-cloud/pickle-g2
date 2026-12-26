@@ -11,12 +11,16 @@
  *    the row limit (7 rows on the 576×288 G2 canvas);
  *  - glasses touch: single_tap = 원문 함께 보기, long_press = 일시정지/재개,
  *    double_tap = 화면·로그 비우기;
- *  - UI RPCs, display diagnostics, persistence across a reload.
+ *  - UI RPCs, display diagnostics, persistence across a reload;
+ *  - v1.1.0 dual engine: translation-stream passthrough → direct fetch
+ *    translation (Google gtx → MyMemory fallback, mocked fetch), the
+ *    transcription.on fallback, 450ms interim debounce, same-language raw
+ *    passthrough, keepEnglishRaw, dedupe, and the lastSource badge.
  */
 
 import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
-import type {TranslationData} from "@mentra/miniapp/background"
+import type {TranscriptionData, TranslationData} from "@mentra/miniapp/background"
 import type {AppState, Channels} from "../src/shared/channels"
 import {getStateForTest, startMiniapp} from "../src/background/app"
 
@@ -63,6 +67,10 @@ async function tick(fake: Fake, ms = 15): Promise<void> {
   await fake.settled(10)
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
 async function stateOf(fake: Fake): Promise<AppState> {
   return (await fake.request("getState", {})) as AppState
 }
@@ -84,6 +92,40 @@ function tr(text: string, extra: Partial<TranslationData> = {}): TranslationData
 }
 
 async function main() {
+  // ── Global fetch mock for the direct translation engine (v1.1.0) ───────
+  const realFetch = globalThis.fetch
+  const fetchLog: string[] = []
+  let googleMode: "ok" | "reject" | "empty" = "ok"
+  let myMemoryMode: "ok" | "reject" = "ok"
+  const EN_KO_DICT: Record<string, string> = {
+    "Good morning, how are you?": "좋은 아침이에요, 잘 지내세요?",
+    "Where is the bathroom?": "화장실이 어디예요?",
+    "I would like a coffee": "커피 한 잔 주세요",
+    "One two three": "하나 둘 셋",
+    "I need a taxi": "택시가 필요해요",
+  }
+  const jsonResponse = (body: unknown, status = 200): Response =>
+    new Response(JSON.stringify(body), {status, headers: {"content-type": "application/json"}})
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+    fetchLog.push(url)
+    const u = new URL(url)
+    const q = u.searchParams.get("q") ?? ""
+    if (u.hostname === "translate.googleapis.com") {
+      if (googleMode === "reject") throw new Error("google network down")
+      if (googleMode === "empty") return jsonResponse([[["", q, null, null, 1]], null, "en"])
+      const t = EN_KO_DICT[q] ?? `[${u.searchParams.get("tl") || ""}] ${q}`
+      return jsonResponse([[[t, q, null, null, 1]], null, "en"])
+    }
+    if (u.hostname === "api.mymemory.translated.net") {
+      if (myMemoryMode === "reject") throw new Error("mymemory down")
+      const tl = (u.searchParams.get("langpair") || "").split("|")[1] || "ko"
+      const t = EN_KO_DICT[q] ?? `[mm:${tl}] ${q}`
+      return jsonResponse({responseData: {translatedText: t}})
+    }
+    throw new Error(`unexpected fetch: ${url}`)
+  }) as typeof fetch
+
   const fake = fakeSession<Channels>()
   fake.connect(true, "Even Realities G2")
 
@@ -132,7 +174,12 @@ async function main() {
   assert.deepEqual(board(fake).lines, ["🎧 듣는 중… 자동 → 한국어"], "idle placeholder on the glasses")
 
   let st = await stateOf(fake)
-  assert.deepEqual(st.settings, {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false}, "defaults")
+  assert.deepEqual(
+    st.settings,
+    {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false},
+    "defaults",
+  )
+  assert.equal(st.lastSource, "", "no receive source before the first line")
   assert.equal(st.history.length, 0)
   assert.equal(st.liveLine, "")
   assert.equal(st.liveOriginal, "")
@@ -269,7 +316,7 @@ async function main() {
 
   // ── D) Language chips (setSettings) → re-subscribe ───────────────────────
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "en", targetLang: "ja", showOriginal: true, paused: false},
+    settings: {sourceLang: "en", targetLang: "ja", showOriginal: true, paused: false, keepEnglishRaw: false},
   })) as AppState
   await tick(fake)
   assert.equal(st.subscription, "● 번역 중 · 영어 → 일본어")
@@ -292,7 +339,7 @@ async function main() {
 
   // Back to auto, target Chinese → to("zh-CN").
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false},
+    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false, keepEnglishRaw: false},
   })) as AppState
   await tick(fake)
   assert.equal(activeTo, 1, "auto source → to() again")
@@ -301,13 +348,13 @@ async function main() {
 
   // Paused through settings → no subscription; unpaused → subscribed again.
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: true},
+    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: true, keepEnglishRaw: false},
   })) as AppState
   await tick(fake)
   assert.equal(active(), 0, "paused from the UI → unsubscribed")
   assert.equal(board(fake).lines[board(fake).lines.length - 1], "⏸ 일시정지 · 길게 눌러 재개")
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false},
+    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false, keepEnglishRaw: false},
   })) as AppState
   await tick(fake)
   assert.equal(activeTo, 1, "unpaused from the UI → subscribed again")
@@ -315,7 +362,7 @@ async function main() {
 
   // Unknown language codes fall back to the defaults and re-subscribe to ko.
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "fr" as never, targetLang: "de" as never, showOriginal: true, paused: false},
+    settings: {sourceLang: "fr" as never, targetLang: "de" as never, showOriginal: true, paused: false, keepEnglishRaw: false},
   })) as AppState
   await tick(fake)
   assert.equal(st.settings.sourceLang, "auto", "unknown source language → auto")
@@ -423,6 +470,246 @@ async function main() {
   assert.equal(JSON.parse(fake2.storage.get(STORAGE_KEY) as string).history.length, 0)
   assert.deepEqual(board(fake2).lines, ["🎧 듣는 중… 자동 → 한국어"], "cleared → idle placeholder again")
 
+  // ── H) v1.1.0 dual engine: transcription + direct fetch translation ──────
+  const store2: Record<string, string> = {}
+  for (const [k, v] of fake2.storage) store2[k] = v
+  const fake3 = fakeSession<Channels>({storage: store2})
+  fake3.connect(true, "Even Realities G2")
+  // translation.to is an on…-style listener in the fake (not in `calls`): spy to capture its handler.
+  const tr3To = fake3.session.translation.to
+  const tr3ToHandlers: Array<(d: TranslationData) => void> = []
+  ;(fake3.session.translation as unknown as {to: typeof tr3To}).to = (target, handler) => {
+    tr3ToHandlers.push(handler)
+    return tr3To(target, handler)
+  }
+  await startMiniapp(fake3.session)
+  await tick(fake3)
+  setCapabilities(fake3, G2_CAPS)
+  await tick(fake3)
+  await fake3.request("setSettings", {
+    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false},
+  })
+  await fake3.request("clearHistory", {})
+  await tick(fake3)
+  fetchLog.length = 0
+
+  assert.equal(tr3ToHandlers.length, 1, "translation.to is subscribed on the new session")
+  const onTr3 = tr3ToHandlers[0]
+  const emitTx = (data: TranscriptionData) => fake3.emit(fake3.session.transcription.on, data)
+
+  // H1) The reported bug: the translation stream passes the English original
+  //     through untranslated (text === originalText) → direct fetch translation.
+  googleMode = "ok"
+  onTr3({
+    text: "Good morning, how are you?",
+    originalText: "Good morning, how are you?",
+    isFinal: true,
+    sourceLanguage: "en-US",
+    targetLanguage: "ko-KR",
+    utteranceId: "u1",
+  })
+  await sleep(60)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 1, "passthrough stream line → direct translation stored")
+  assert.equal(st.history[0]?.original, "Good morning, how are you?")
+  assert.equal(st.history[0]?.translated, "좋은 아침이에요, 잘 지내세요?")
+  assert.equal(st.lastSource, "direct", "badge → 음성인식+직접번역")
+  assert.equal(fetchLog.length, 1, "one direct fetch")
+  assert.match(
+    fetchLog[0] || "",
+    /^https:\/\/translate\.googleapis\.com\/translate_a\/single\?client=gtx&sl=auto&tl=ko&dt=t&q=Good%20morning/,
+  )
+  lines = board(fake3).lines
+  assert.deepEqual(
+    lines,
+    ["Good morning, how are you?", "→ 좋은 아침이에요, 잘 지내세요?"],
+    "direct translation on the glasses",
+  )
+
+  // H2) The same sentence from transcription (both streams carry it) → deduped.
+  emitTx({text: "Good morning, how are you?", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(40)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 1, "same sentence from transcription is deduped")
+  assert.equal(fetchLog.length, 1, "no second fetch for the duplicate")
+
+  // H3) Stream silent → the transcription sentence is translated directly.
+  emitTx({text: "Where is the bathroom?", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(60)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 2)
+  assert.equal(st.history[1]?.original, "Where is the bathroom?")
+  assert.equal(st.history[1]?.translated, "화장실이 어디예요?", "transcription sentence translated directly")
+  assert.equal(st.history[1]?.sourceLanguage, "en-US")
+  assert.equal(st.lastSource, "direct")
+  assert.equal(fetchLog.length, 2)
+
+  // H4) Both streams for one utterance (stream interim + transcription final) → one line.
+  onTr3({
+    text: "I would like a coffee",
+    originalText: "I would like a coffee",
+    isFinal: false,
+    sourceLanguage: "en-US",
+    targetLanguage: "ko-KR",
+    utteranceId: "u4",
+  })
+  await sleep(20)
+  emitTx({text: "I would like a coffee", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(600)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 3, "same utterance from both streams stored once")
+  assert.equal(st.history[2]?.translated, "커피 한 잔 주세요")
+  assert.equal(st.liveLine, "", "interim cleared by the final")
+  assert.equal(fetchLog.length, 3, "one fetch for the utterance")
+
+  // H5) Interim → 450ms debounce → live subtitle; final reuses the cache.
+  emitTx({text: "One two three", isFinal: false, source: "cloud", language: "en-US"})
+  await sleep(250)
+  st = await stateOf(fake3)
+  assert.equal(st.liveLine, "", "interim translation waits for the 450ms debounce")
+  assert.equal(fetchLog.length, 3, "no fetch before the debounce")
+  await sleep(300)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.liveLine, "하나 둘 셋", "debounced interim → liveLine")
+  assert.equal(st.liveOriginal, "One two three")
+  assert.equal(st.history.length, 3, "interim is not history")
+  assert.equal(st.lastSource, "direct")
+  assert.equal(fetchLog.length, 4)
+  lines = board(fake3).lines
+  assert.deepEqual(lines.slice(-2), ["One two three", "→ 하나 둘 셋"], "live subtitle at the bottom of the glasses")
+
+  emitTx({text: "One two three", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(40)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 4, "final appended")
+  assert.equal(st.history[3]?.translated, "하나 둘 셋")
+  assert.equal(st.liveLine, "", "live line cleared")
+  assert.equal(fetchLog.length, 4, "cached direct translation reused for the final")
+
+  // H6) A real stream translation takes priority and upgrades the direct line.
+  emitTx({text: "Thank you very much", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(60)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 5)
+  assert.equal(st.history[4]?.translated, "[ko] Thank you very much")
+  assert.equal(st.lastSource, "direct")
+
+  onTr3({
+    text: "정말 감사합니다",
+    originalText: "Thank you very much",
+    isFinal: true,
+    sourceLanguage: "en-US",
+    targetLanguage: "ko-KR",
+    utteranceId: "u6",
+  })
+  await sleep(60)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 5, "genuine stream translation upgrades the direct line in place")
+  assert.equal(st.history[4]?.translated, "정말 감사합니다", "genuine translation takes priority")
+  assert.equal(st.lastSource, "translation", "badge → 번역 스트림")
+  assert.ok(board(fake3).lines.includes("→ 정말 감사합니다"))
+
+  // H7) While the stream is healthy, transcription is skipped (no duplicates).
+  const fetchesBeforeHealthy = fetchLog.length
+  emitTx({text: "Hello there", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(40)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 5, "transcription skipped while the translation stream is healthy")
+  assert.equal(fetchLog.length, fetchesBeforeHealthy)
+
+  // H8) A sentence already in the target language → shown raw, no translation call.
+  onTr3({
+    text: "안녕하세요 반갑습니다",
+    originalText: "안녕하세요 반갑습니다",
+    isFinal: true,
+    sourceLanguage: "ko-KR",
+    targetLanguage: "ko-KR",
+    utteranceId: "u8",
+  })
+  await sleep(40)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 6)
+  assert.equal(st.history[5]?.original, "", "same-language line has no duplicate original row")
+  assert.equal(st.history[5]?.translated, "안녕하세요 반갑습니다")
+  assert.equal(fetchLog.length, fetchesBeforeHealthy, "no translation call for the target language")
+  assert.equal(board(fake3).lines[board(fake3).lines.length - 1], "안녕하세요 반갑습니다")
+
+  // H9) keepEnglishRaw ON → English shown raw, no translation call.
+  await fake3.request("setSettings", {
+    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: true},
+  })
+  await tick(fake3)
+  assert.equal((await stateOf(fake3)).settings.keepEnglishRaw, true, "keepEnglishRaw toggled on")
+  const fetchesBeforeRaw = fetchLog.length
+  emitTx({text: "Good night", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(40)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 7)
+  assert.equal(st.history[6]?.original, "")
+  assert.equal(st.history[6]?.translated, "Good night", "keepEnglishRaw → English shown raw")
+  assert.equal(fetchLog.length, fetchesBeforeRaw, "no translation call with keepEnglishRaw on")
+
+  // H10) keepEnglishRaw OFF; Google gives an empty result → MyMemory fallback.
+  await fake3.request("setSettings", {
+    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false},
+  })
+  await tick(fake3)
+  googleMode = "empty"
+  const fetchesBeforeFallback = fetchLog.length
+  emitTx({text: "I need a taxi", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(80)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 8)
+  assert.equal(st.history[7]?.translated, "택시가 필요해요", "MyMemory fallback translation")
+  assert.equal(fetchLog.length, fetchesBeforeFallback + 2, "google then MyMemory")
+  assert.match(
+    fetchLog[fetchLog.length - 1] || "",
+    /^https:\/\/api\.mymemory\.translated\.net\/get\?q=I%20need%20a%20taxi&langpair=en\|ko$/,
+  )
+  googleMode = "ok"
+
+  // H11) Every API fails → the original is shown and the event says so.
+  googleMode = "reject"
+  myMemoryMode = "reject"
+  emitTx({text: "This will fail", isFinal: true, source: "cloud", language: "en-US"})
+  await sleep(80)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 9)
+  assert.equal(st.history[8]?.translated, "This will fail", "falls back to the original when every API fails")
+  assert.match(st.lastEvent || "", /직접 번역 실패/)
+  googleMode = "ok"
+  myMemoryMode = "ok"
+
+  // H12) A genuine stream line switches the badge back to 번역 스트림.
+  onTr3({
+    text: "천만에요",
+    originalText: "You're welcome",
+    isFinal: true,
+    sourceLanguage: "en-US",
+    targetLanguage: "ko-KR",
+    utteranceId: "u12",
+  })
+  await sleep(40)
+  await tick(fake3)
+  st = await stateOf(fake3)
+  assert.equal(st.history.length, 10)
+  assert.equal(st.history[9]?.translated, "천만에요")
+  assert.equal(st.lastSource, "translation", "badge returns to 번역 스트림")
+
+  globalThis.fetch = realFetch
   console.log("✓ pickle_translate smoke test passed")
 }
 

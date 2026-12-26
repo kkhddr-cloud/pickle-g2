@@ -19,7 +19,16 @@ export interface Settings {
   showOriginal: boolean
   /** Paused: the translation subscription is torn down until resumed. */
   paused: boolean
+  /**
+   * "영어는 원문 그대로": when on, English speech is shown raw without a
+   * translation call. Default false — English is translated to the target
+   * language like everything else.
+   */
+  keepEnglishRaw: boolean
 }
+
+/** Which engine delivered the most recent line (top-of-screen diagnostics). */
+export type ReceiveSource = "translation" | "direct" | ""
 
 /** One finalized translation (one utterance). */
 export interface TranslationLine {
@@ -59,6 +68,8 @@ export interface AppState {
   liveOriginal: string
   /** One-line subscription status for the UI pill (e.g. "● 번역 중 · 자동 → 한국어"). */
   subscription: string
+  /** Most recent receive path: cloud translation stream vs transcription + direct fetch. */
+  lastSource: ReceiveSource
   /** Last event feedback (one line for the UI). */
   lastEvent?: string
   /** One-line human-readable glasses display status for the UI badge. */
