@@ -1,9 +1,9 @@
 {
   "$schema": "./node_modules/@mentra/miniapp-cli/schema/miniapp.schema.json",
   "packageName": "io.github.kkhddr_cloud.pickle_g2",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "name": "피클 G2 체크리스트",
-  "description": "피클 알림과 붙여넣은 목록을 Even Realities G2 안경 화면에 고정 표시하고, 안경 마이크 음성으로 체크·해제·페이지 이동하는 체크리스트",
+  "description": "피클 알림과 붙여넣은 목록을 Even Realities G2 안경 화면에 고정 표시하고, 안경 마이크 음성으로 체크·해제·페이지 이동 및 현장 받아쓰기·공유하는 체크리스트",
   "icon": "icon.png",
   "type": "standard",
   "minHostVersion": "1.42.0",
@@ -18,7 +18,7 @@
     },
     {
       "type": "MICROPHONE",
-      "description": "안경 마이크로 개체번호와 완료/취소를 말해 체크리스트를 조작합니다."
+      "description": "안경 마이크로 개체번호와 완료/취소를 말해 체크리스트를 조작하고, 현장에서 수정·임신 감정 내용을 받아씁니다."
     }
   ],
   "hardwareRequirements": [

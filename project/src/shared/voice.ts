@@ -17,6 +17,8 @@
 
 export type VoiceAction = "nextPage" | "prevPage" | "show" | "hide" | "undoLast"
 export type VoiceIntent = "done" | "undo"
+/** Control commands heard while the dictation (받아쓰기) mode is on. */
+export type DictateCommand = "startDictate" | "endDictate" | "deleteLast" | "nextPage" | "prevPage" | "hide" | "show" | null
 
 export interface VoiceResult {
   /** Digit groups (3–4 digits) heard in the sentence. */
@@ -175,4 +177,115 @@ export function parseVoice(raw: string, items: Array<{text: string}>): VoiceResu
   }
 
   return {numbers, intent, itemIndexes, action}
+}
+
+// ---------------------------------------------------------------------------
+// Field dictation (현장 받아쓰기)
+// ---------------------------------------------------------------------------
+
+const DICTATE_START_PHRASES = ["기록시작", "받아쓰기", "받아쓰기시작", "받아적기", "메모시작"]
+const DICTATE_END_PHRASES = [
+  "기록끝",
+  "기록종료",
+  "기록끝내",
+  "기록중지",
+  "체크모드",
+  "체크리스트",
+  "받아쓰기끝",
+  "받아쓰기종료",
+  "받아쓰기모드끝",
+]
+const DELETE_LAST_PHRASES = ["방금삭제", "마지막삭제", "방금지워", "마지막지워", "지워", "지워줘", "삭제"]
+
+/**
+ * Command phrases are matched against the space-free utterance. Short single
+ * words ("지워", "삭제") must be the whole utterance; longer phrases may carry
+ * a few extra syllables ("이제 기록 끝", "체크 모드로").
+ */
+function matchesCmd(compact: string, phrases: string[]): boolean {
+  for (const p of phrases) {
+    if (!p) continue
+    if (compact === p) return true
+    if (p.length >= 3 && compact.indexOf(p) !== -1 && compact.length <= p.length + 4) return true
+  }
+  return false
+}
+
+/** "기록 시작" / "받아쓰기" / "메모 시작" — switch the glasses into dictation. */
+export function isDictateStart(raw: string): boolean {
+  const {compact} = compactOf(raw)
+  if (!compact) return false
+  if (matchesCmd(compact, DICTATE_END_PHRASES)) return false
+  return matchesCmd(compact, DICTATE_START_PHRASES)
+}
+
+/** Control commands inside dictation mode (never stored as notes). */
+export function matchDictationCommand(raw: string): DictateCommand {
+  const {compact} = compactOf(raw)
+  if (!compact) return null
+  if (matchesCmd(compact, DICTATE_END_PHRASES)) return "endDictate"
+  if (matchesCmd(compact, DELETE_LAST_PHRASES)) return "deleteLast"
+  if (matchesCmd(compact, NEXT_PHRASES)) return "nextPage"
+  if (matchesCmd(compact, PREV_PHRASES)) return "prevPage"
+  if (matchesCmd(compact, HIDE_PHRASES)) return "hide"
+  if (matchesCmd(compact, SHOW_PHRASES)) return "show"
+  if (matchesCmd(compact, DICTATE_START_PHRASES)) return "startDictate"
+  return null
+}
+
+// A run of 3+ Korean digit names ("삼칠사오", "구 일 공 사") → digits.
+// Unlike KO_DIGIT_RUN used for command matching, this never swallows the
+// space after the run, so "구 일 공 사 3745" becomes "9104 3745".
+const KO_DIGIT_RUN3 = /[공영일이삼사오육륙칠팔구](?:[ \t]*[공영일이삼사오육륙칠팔구]){2,}/g
+
+function convertKoreanDigitRuns(t: string): string {
+  return t.replace(KO_DIGIT_RUN3, (run) => {
+    let out = ""
+    for (const ch of run) {
+      const d = DIGIT_WORDS[ch]
+      if (d) out += d
+    }
+    return out
+  })
+}
+
+/** "3 7 4 5" → "3745"; a very long single-digit run splits into 4-digit IDs. */
+function mergeDictationDigits(t: string): string {
+  const toks = t.split(/\s+/).filter(Boolean)
+  const out: string[] = []
+  let run = ""
+  const flush = (): void => {
+    if (!run) return
+    if (run.length > 4 && run.length % 4 === 0) {
+      for (let i = 0; i < run.length; i += 4) out.push(run.slice(i, i + 4))
+    } else {
+      out.push(run)
+    }
+    run = ""
+  }
+  for (const tok of toks) {
+    if (/^\d$/.test(tok)) {
+      run += tok
+      continue
+    }
+    flush()
+    out.push(tok)
+  }
+  flush()
+  return out.join(" ")
+}
+
+/**
+ * Normalize one dictated line without touching Korean words: only digit runs
+ * are joined ("3 7 4 5" → "3745", "삼칠사오" → "3745", "구 일 공 사" →
+ * "9104"). Words like 임신 · 공태 · 무발정 · 피지 · 수정 stay as heard.
+ */
+export function normalizeDictation(raw: string): string {
+  let t = (raw || "").normalize("NFKC")
+  t = t.replace(/[.,!?~·"'`…:;()\[\]{}<>]/g, " ")
+  t = t.replace(/\s+/g, " ").trim()
+  if (!t) return ""
+  t = convertKoreanDigitRuns(t)
+  t = mergeDictationDigits(t)
+  return t.replace(/\s+/g, " ").trim()
 }

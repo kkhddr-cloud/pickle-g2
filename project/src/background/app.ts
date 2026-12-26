@@ -14,12 +14,14 @@
  */
 
 import type {PhoneNotificationData, RenderElement, RenderResult, TranscriptionData, TypedMiniappSession} from "@mentra/miniapp/background"
-import type {AppState, Channels, ChecklistItem, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
+import type {AppState, Channels, ChecklistItem, DictationNote, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
-import {parseVoice} from "../shared/voice"
+import {isDictateStart, matchDictationCommand, normalizeDictation, parseVoice} from "../shared/voice"
 
 const STORAGE_KEY = "pickleG2.state.v1"
 const MAX_NOTIFICATIONS = 30
+const MAX_NOTES = 200
+const DICTATE_HEADER = "[현장 받아쓰기]"
 
 const DEFAULT_SETTINGS: Settings = {
   keywords: ["[", "수정", "권영학", "여성일", "체크"],
@@ -45,6 +47,10 @@ function freshState(): AppState {
     items: [],
     page: 0,
     visible: true,
+    mode: "checklist",
+    notes: [],
+    notesPage: 0,
+    notesPages: 1,
     sourceId: null,
     notifications: [],
     settings: defaultSettings(),
@@ -88,6 +94,7 @@ function cloneState(): AppState {
   const snap = JSON.parse(JSON.stringify(state)) as AppState
   snap.pages = pageCount()
   snap.pageSize = pageSize
+  snap.notesPages = notesPageCount()
   return snap
 }
 
@@ -184,6 +191,16 @@ function clampPage(): void {
   if (state.page < 0) state.page = 0
 }
 
+function notesPageCount(): number {
+  return Math.max(1, Math.ceil(state.notes.length / pageSize))
+}
+
+function clampNotesPage(): void {
+  const pages = notesPageCount()
+  if (state.notesPage > pages - 1) state.notesPage = pages - 1
+  if (state.notesPage < 0) state.notesPage = 0
+}
+
 function scheduleRetry(): void {
   if (retryCount >= 12) return
   retryCount += 1
@@ -215,7 +232,11 @@ async function renderGlasses(notifyUi = true): Promise<void> {
 
   updateLayout(s)
 
-  if (!state.visible || state.items.length === 0) {
+  const dictate = state.mode === "dictate"
+  // Checklist with no items has nothing to pin; dictation always shows its
+  // header (and a listening hint) so the wearer sees that it is recording.
+  const nothingToShow = dictate ? !state.visible : !state.visible || state.items.length === 0
+  if (nothingToShow) {
     try {
       const result = await s.display.render([])
       recordDisplayResult(result, true)
@@ -233,18 +254,31 @@ async function renderGlasses(notifyUi = true): Promise<void> {
     return
   }
 
-  clampPage()
-  const pages = pageCount()
-  const start = state.page * pageSize
-  const slice = state.items.slice(start, start + pageSize)
-  let done = 0
-  for (const it of state.items) if (it.done) done += 1
+  let lines: string[]
+  if (dictate) {
+    clampNotesPage()
+    const pages = notesPageCount()
+    // notesPage 0 = the newest chunk, shown oldest → newest (the last line is
+    // what was just dictated).
+    const end = Math.max(0, state.notes.length - state.notesPage * pageSize)
+    const start = Math.max(0, end - pageSize)
+    const slice = state.notes.slice(start, end)
+    lines = [`${DICTATE_HEADER}  ${state.notesPage + 1}/${pages}  ✎ ${state.notes.length}`]
+    if (slice.length === 0) lines.push("안경 보고 말하면 여기에 받아씁니다")
+    for (const note of slice) lines.push(note.text)
+  } else {
+    clampPage()
+    const pages = pageCount()
+    const start = state.page * pageSize
+    const slice = state.items.slice(start, start + pageSize)
+    let done = 0
+    for (const it of state.items) if (it.done) done += 1
 
-  const title = state.title.trim() || "체크리스트"
-  const header = `${title}  ${state.page + 1}/${pages}  ✓ ${done}/${state.items.length}`
-  const lines: string[] = [header]
-  for (const item of slice) {
-    lines.push(`${item.done ? "✓" : "□"} ${item.text}`)
+    const title = state.title.trim() || "체크리스트"
+    lines = [`${title}  ${state.page + 1}/${pages}  ✓ ${done}/${state.items.length}`]
+    for (const item of slice) {
+      lines.push(`${item.done ? "✓" : "□"} ${item.text}`)
+    }
   }
 
   const board: RenderElement = {
@@ -371,11 +405,29 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
         if (notifications.length >= MAX_NOTIFICATIONS) break
       }
     }
+    const notes: DictationNote[] = []
+    if (Array.isArray(parsed.notes)) {
+      for (const n of parsed.notes) {
+        if (!n || typeof n !== "object") continue
+        const rawText = typeof n.text === "string" ? n.text.trim() : ""
+        if (!rawText) continue
+        notes.push({
+          id: typeof n.id === "string" && n.id ? n.id : newId("d"),
+          text: rawText,
+          ts: typeof n.ts === "number" && n.ts > 0 ? n.ts : Date.now(),
+        })
+        if (notes.length >= MAX_NOTES) break
+      }
+    }
     state = {
       title: typeof parsed.title === "string" ? parsed.title : "",
       items,
       page: typeof parsed.page === "number" && parsed.page >= 0 ? Math.floor(parsed.page) : 0,
       visible: parsed.visible !== false,
+      mode: parsed.mode === "dictate" ? "dictate" : "checklist",
+      notes,
+      notesPage: typeof parsed.notesPage === "number" && parsed.notesPage >= 0 ? Math.floor(parsed.notesPage) : 0,
+      notesPages: 1,
       sourceId: typeof parsed.sourceId === "string" ? parsed.sourceId : null,
       notifications,
       settings: sanitizeSettings(parsed.settings ?? base.settings),
@@ -385,6 +437,7 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       pageSize,
     }
     clampPage()
+    clampNotesPage()
   } catch (err) {
     console.warn("[pickle-g2] loadState failed, starting fresh", err)
     state = freshState()
@@ -469,6 +522,62 @@ function toggleVisible(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Field dictation actions (현장 받아쓰기)
+// ---------------------------------------------------------------------------
+
+function appendNote(text: string): DictationNote | null {
+  const t = text.trim()
+  if (!t) return null
+  const note: DictationNote = {id: newId("d"), text: t, ts: Date.now()}
+  state.notes.push(note)
+  if (state.notes.length > MAX_NOTES) state.notes = state.notes.slice(state.notes.length - MAX_NOTES)
+  state.notesPage = 0
+  return note
+}
+
+function notesPlainText(): string {
+  return state.notes.map((n) => n.text).join("\n")
+}
+
+function nextNotesPage(): boolean {
+  const pages = notesPageCount()
+  if (pages <= 1 || state.notesPage >= pages - 1) return false
+  state.notesPage += 1
+  void sync()
+  return true
+}
+
+function prevNotesPage(): boolean {
+  if (state.notesPage <= 0) return false
+  state.notesPage -= 1
+  void sync()
+  return true
+}
+
+function deleteLastNote(): boolean {
+  const removed = state.notes.pop()
+  if (!removed) return false
+  clampNotesPage()
+  state.lastVoice = `방금 받아쓰기 삭제: ${shortLabel(removed.text)}`
+  void sync()
+  return true
+}
+
+function enterDictate(): void {
+  state.mode = "dictate"
+  state.visible = true
+  state.notesPage = 0
+  retryCount = 0
+  state.lastVoice = '현장 받아쓰기 시작 — 말하면 받아씁니다 ("기록 끝"으로 복귀)'
+}
+
+async function exitDictate(): Promise<void> {
+  state.mode = "checklist"
+  state.lastVoice = "체크리스트 모드로 복귀"
+  await sync()
+}
+
+// ---------------------------------------------------------------------------
 // Voice commands (glasses microphone → session.transcription)
 // ---------------------------------------------------------------------------
 
@@ -479,13 +588,81 @@ function shortLabel(text: string): string {
   return t.length > 14 ? `${t.slice(0, 14)}…` : t
 }
 
+async function handleDictationUtterance(spoken: string): Promise<void> {
+  const cmd = matchDictationCommand(spoken)
+
+  if (cmd === "endDictate") {
+    await exitDictate()
+    return
+  }
+  if (cmd === "startDictate") {
+    state.lastVoice = "현장 받아쓰기 중 — 말하면 받아씁니다"
+    await sync(false)
+    return
+  }
+  if (cmd === "hide") {
+    const changed = state.visible
+    state.visible = false
+    state.lastVoice = "화면 숨김"
+    await sync(changed)
+    return
+  }
+  if (cmd === "show") {
+    const changed = !state.visible
+    state.visible = true
+    if (changed) retryCount = 0
+    state.lastVoice = "화면 표시"
+    await sync(changed)
+    return
+  }
+  if (cmd === "nextPage" || cmd === "prevPage") {
+    const pages = notesPageCount()
+    const prev = state.notesPage
+    if (cmd === "nextPage" && pages > 1 && state.notesPage < pages - 1) state.notesPage += 1
+    else if (cmd === "prevPage" && state.notesPage > 0) state.notesPage -= 1
+    state.lastVoice =
+      state.notesPage !== prev
+        ? `${cmd === "nextPage" ? "다음" : "이전"} 페이지 ${state.notesPage + 1}/${pages}`
+        : `받아쓰기 ${state.notesPage + 1}/${pages}`
+    await sync(state.notesPage !== prev)
+    return
+  }
+  if (cmd === "deleteLast") {
+    if (!deleteLastNote()) {
+      state.lastVoice = "지울 받아쓰기 없음"
+      await sync(false)
+    }
+    return
+  }
+
+  // Plain dictation: normalize digit runs and keep the line on the glasses.
+  const text = normalizeDictation(spoken)
+  if (!text) return
+  const note = appendNote(text)
+  if (!note) return
+  state.lastVoice = `받아쓰기: ${shortLabel(note.text)}`
+  await sync()
+}
+
 async function handleTranscription(data: TranscriptionData): Promise<void> {
   await stateReady
   if (!data || data.isFinal === false) return
   if (!state.settings.voiceControl) return
-  if (state.items.length === 0) return
   const spoken = (data.text || "").trim()
   if (!spoken) return
+
+  // Mode switches must work even while the checklist is empty.
+  if (state.mode === "dictate") {
+    await handleDictationUtterance(spoken)
+    return
+  }
+  if (isDictateStart(spoken)) {
+    enterDictate()
+    await sync()
+    return
+  }
+
+  if (state.items.length === 0) return
 
   const res = parseVoice(spoken, state.items)
   const parts: string[] = []
@@ -560,7 +737,25 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
     try {
       // Korean hint + boosted command words (best effort; a host may refuse).
       void Promise.resolve(
-        s.transcription.configure({languageHints: ["ko"], vocabulary: ["완료", "취소", "해제", "되돌리기", "체크"]}),
+        s.transcription.configure({
+          languageHints: ["ko"],
+          vocabulary: [
+            "완료",
+            "취소",
+            "해제",
+            "되돌리기",
+            "체크",
+            "받아쓰기",
+            "기록 시작",
+            "기록 끝",
+            "방금 삭제",
+            "임신",
+            "공태",
+            "무발정",
+            "피지",
+            "수정",
+          ],
+        }),
       ).catch((err) => {
         console.warn("[pickle-g2] transcription.configure failed", err)
       })
@@ -729,6 +924,73 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     updateLayout(s)
     return sync()
   })
+
+  // ── Field dictation (현장 받아쓰기) — v1.0.3 ─────────────────────────────
+  s.ui.handle("setMode", async ({mode}) => {
+    await stateReady
+    const next = mode === "dictate" ? "dictate" : "checklist"
+    if (state.mode !== next) {
+      if (next === "dictate") enterDictate()
+      else state.mode = "checklist"
+    }
+    return sync()
+  })
+
+  s.ui.handle("updateNote", async ({id, text}) => {
+    await stateReady
+    const note = state.notes.find((n) => n.id === id)
+    const t = (text || "").replace(/\s+/g, " ").trim()
+    if (note && t) note.text = t
+    return sync()
+  })
+
+  s.ui.handle("removeNote", async ({id}) => {
+    await stateReady
+    state.notes = state.notes.filter((n) => n.id !== id)
+    clampNotesPage()
+    return sync()
+  })
+
+  s.ui.handle("clearNotes", async () => {
+    await stateReady
+    state.notes = []
+    state.notesPage = 0
+    return sync()
+  })
+
+  s.ui.handle("setNotesPage", async ({page}) => {
+    await stateReady
+    const pages = notesPageCount()
+    const p = typeof page === "number" && !Number.isNaN(page) ? Math.floor(page) : 0
+    state.notesPage = Math.min(Math.max(p, 0), pages - 1)
+    return sync()
+  })
+
+  s.ui.handle("copyNotes", async () => {
+    await stateReady
+    const text = notesPlainText()
+    if (!text) return {ok: false, error: "받아쓴 내용이 없습니다"}
+    try {
+      await s.system.copyToClipboard(text)
+      return {ok: true}
+    } catch (err) {
+      console.warn("[pickle-g2] system.copyToClipboard failed", err)
+      return {ok: false, error: err instanceof Error ? err.message : String(err)}
+    }
+  })
+
+  s.ui.handle("shareNotes", async ({title}) => {
+    await stateReady
+    const text = notesPlainText()
+    if (!text) return {ok: false, error: "받아쓴 내용이 없습니다"}
+    try {
+      const res = await s.system.share({text, title: (title || "").trim() || "현장 받아쓰기"})
+      return {ok: res?.success !== false, cancelled: res?.cancelled === true}
+    } catch (err) {
+      console.warn("[pickle-g2] system.share failed", err)
+      return {ok: false, error: err instanceof Error ? err.message : String(err)}
+    }
+  })
 }
 
 
@@ -746,6 +1008,21 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // Glasses input: touch gestures and (optional) button.
   s.input.onTouch((touch) => {
     const kind = touch && typeof touch.kind === "string" ? touch.kind : ""
+    if (state.mode === "dictate") {
+      // Field dictation: swipes page through notes, double tap deletes the
+      // last dictated line, long press toggles the display.
+      if (kind === "swipe_up") nextNotesPage()
+      else if (kind === "swipe_down") prevNotesPage()
+      else if (kind === "double_tap") deleteLastNote()
+      else if (kind === "long_press") toggleVisible()
+      else if (kind === "triple_tap") {
+        if (state.notesPage !== 0) {
+          state.notesPage = 0
+          void sync()
+        }
+      }
+      return
+    }
     if (kind === "swipe_up") nextPage()
     else if (kind === "swipe_down") prevPage()
     else if (kind === "single_tap") checkNextOnPage()
@@ -761,6 +1038,7 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
 
   s.input.onButtonPress((press) => {
     if (press && press.pressType === "long") toggleVisible()
+    else if (state.mode === "dictate") nextNotesPage()
     else nextPage()
   })
 
@@ -792,6 +1070,7 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   stateReady = loadState(s)
   await stateReady
   clampPage()
+  clampNotesPage()
   updateVoiceSubscription(s)
   await renderGlasses()
 }

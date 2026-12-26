@@ -11,6 +11,7 @@ import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
 import type {AppState, Channels, DisplayDiagnostics} from "../src/shared/channels"
 import {startMiniapp} from "../src/background/app"
+import {normalizeDictation} from "../src/shared/voice"
 
 type Frame = Array<{id?: string; type?: string; text?: string; box?: unknown; style?: Record<string, unknown>}>
 type Fake = ReturnType<typeof fakeSession<Channels>>
@@ -375,6 +376,218 @@ async function main() {
 
   // 9) Persistence: state is in session.storage.
   assert.ok(fake.storage.get("pickleG2.state.v1"), "state persisted")
+
+  // 10) v1.0.3 field dictation (현장 받아쓰기): mode switch, normalization,
+  //     live lines on the glasses, delete commands, paging, share/copy.
+  assert.equal(normalizeDictation("3 7 4 5"), "3745", "spaced digits join")
+  assert.equal(normalizeDictation("삼칠사오"), "3745", "Korean digit run → digits")
+  assert.equal(normalizeDictation("구 일 공 사 3745"), "9104 3745", "Korean digits keep the next number separate")
+  assert.equal(normalizeDictation("9104 임신"), "9104 임신", "임신 stays a word")
+  assert.equal(normalizeDictation("1234 공태 피지"), "1234 공태 피지", "공태 · 피지 stay words")
+  assert.equal(normalizeDictation("4496 1646 sf"), "4496 1646 sf")
+  assert.equal(normalizeDictation("0588 무발정 수정"), "0588 무발정 수정", "무발정 · 수정 stay words")
+
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.mode, "checklist", "default mode is checklist")
+  assert.equal(st.notes.length, 0)
+  assert.equal(st.notesPages, 1)
+
+  // "기록 시작" enters dictation — works even while the checklist is empty.
+  fake.hear("기록 시작")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.mode, "dictate", "\"기록 시작\" enters dictation")
+  assert.equal(st.visible, true)
+  lines = board(fake).lines
+  assert.equal(lines[0], "[현장 받아쓰기]  1/1  ✎ 0")
+  assert.match(lines[1] as string, /받아씁니다/, "listening hint while empty")
+
+  // Each final utterance becomes one line, shown on the glasses right away.
+  fake.hear("여성일 3745 1624")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 1)
+  assert.equal(st.notes[0]?.text, "여성일 3745 1624")
+  assert.ok((st.notes[0]?.ts || 0) > 0, "note carries a timestamp")
+  lines = board(fake).lines
+  assert.equal(lines[0], "[현장 받아쓰기]  1/1  ✎ 1")
+  assert.equal(lines[1], "여성일 3745 1624", "dictated line rendered on glasses")
+  assert.match(st.lastVoice || "", /여성일 3745 1624/, "lastVoice feedback")
+
+  // Interim transcripts are ignored in dictation too.
+  fake.hear("9999 임신", false)
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 1, "interim transcript not saved")
+
+  fake.hear("3 7 4 5")
+  await fake.settled(20)
+  fake.hear("삼칠사오")
+  await fake.settled(20)
+  fake.hear("4496 1646 sf")
+  await fake.settled(20)
+  fake.hear("9104 임신")
+  await fake.settled(20)
+  fake.hear("1234 공태 피지")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.deepEqual(
+    st.notes.map((n) => n.text),
+    ["여성일 3745 1624", "3745", "3745", "4496 1646 sf", "9104 임신", "1234 공태 피지"],
+    "dictation normalizes digits and keeps field words",
+  )
+  lines = board(fake).lines
+  assert.equal(lines.length, 7, "header + 6 dictated lines max")
+  assert.equal(lines[6], "1234 공태 피지", "latest line at the bottom")
+
+  // 7th line → 2 pages; the board stays on the newest page (last 6 lines).
+  fake.hear("구 일 공 사 임신")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 7)
+  assert.equal(st.notes[6]?.text, "9104 임신")
+  assert.equal(st.notesPages, 2, "7 notes / 6 per page = 2 pages")
+  assert.equal(st.notesPage, 0, "new note returns to the newest page")
+  lines = board(fake).lines
+  assert.equal(lines.length, 7)
+  assert.equal(lines[0], "[현장 받아쓰기]  1/2  ✎ 7")
+  assert.equal(lines[1], "3745", "newest page starts at the 2nd note")
+  assert.equal(lines[6], "9104 임신")
+
+  // Swipe up/down + voice page commands move through dictated pages.
+  fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notesPage, 1, "swipe_up → older notes page")
+  lines = board(fake).lines
+  assert.equal(lines.length, 2, "header + 1 older line")
+  assert.equal(lines[1], "여성일 3745 1624")
+  fake.emit(fake.session.input.onTouch, {kind: "swipe_down"})
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notesPage, 0)
+  fake.hear("다음 페이지")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notesPage, 1, "\"다음 페이지\" pages notes, not saved")
+  assert.equal(st.notes.length, 7)
+  fake.emit(fake.session.input.onTouch, {kind: "triple_tap"})
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notesPage, 0, "triple tap returns to newest notes page")
+  fake.hear("이전 페이지")
+  await fake.settled(20)
+  fake.hear("다음 페이지")
+  await fake.settled(20)
+  fake.hear("이전 페이지")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notesPage, 0)
+  assert.equal(st.notes.length, 7, "page commands never stored as notes")
+
+  // "방금 삭제" / "마지막 삭제" / "지워" delete the last line, never stored.
+  fake.hear("방금 삭제")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 6, "\"방금 삭제\" removes the last line")
+  assert.equal(st.notes.some((n) => n.text.indexOf("삭제") !== -1), false, "command not stored")
+  assert.match(st.lastVoice || "", /삭제/)
+  fake.hear("마지막 삭제")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 5, "\"마지막 삭제\" removes the last line")
+  fake.hear("지워")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 4, "\"지워\" removes the last line")
+  assert.equal(st.notes[3]?.text, "4496 1646 sf")
+
+  // Double tap on the glasses also deletes the last dictated line.
+  fake.emit(fake.session.input.onTouch, {kind: "double_tap"})
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.notes.length, 3, "double tap deletes the last line in dictation")
+  assert.equal(st.notes[2]?.text, "3745")
+  assert.equal(st.mode, "dictate", "still in dictation")
+
+  // Hide / show inside dictation.
+  fake.hear("화면 숨겨")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.visible, false)
+  assert.deepEqual(lastFrame(fake), [], "hidden → clear frame")
+  fake.emit(fake.session.input.onTouch, {kind: "long_press"})
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.visible, true, "long press shows the dictation board again")
+  assert.equal(lastFrame(fake)[0]?.id, "board")
+
+  // "기록 끝" returns to checklist; nothing from the command is saved.
+  fake.hear("기록 끝")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.mode, "checklist", "\"기록 끝\" returns to checklist")
+  assert.equal(st.notes.length, 3)
+  assert.equal(st.notes.some((n) => n.text.indexOf("기록") !== -1), false, "end command not stored")
+  assert.deepEqual(lastFrame(fake), [], "empty checklist → clear frame")
+
+  // "받아쓰기" / "메모 시작" enter too; "체크리스트" ends dictation.
+  fake.hear("받아쓰기")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.mode, "dictate", "\"받아쓰기\" enters dictation")
+  fake.hear("4567 임신")
+  await fake.settled(20)
+  fake.hear("체크리스트")
+  await fake.settled(20)
+  st = (await fake.request("getState", {})) as AppState
+  assert.equal(st.mode, "checklist", "\"체크리스트\" → checklist mode")
+  assert.equal(st.notes.length, 4)
+  assert.equal(st.notes[3]?.text, "4567 임신")
+
+  // UI RPC for the dictation tab: tab switch, edit, copy, share, delete, clear.
+  st = (await fake.request("setMode", {mode: "dictate"})) as AppState
+  assert.equal(st.mode, "dictate")
+  assert.equal(st.visible, true)
+  const note0 = st.notes[0] as {id: string; text: string}
+  st = (await fake.request("updateNote", {id: note0.id, text: "  여성일 3745  1624 "})) as AppState
+  assert.equal(st.notes[0]?.text, "여성일 3745 1624", "edit trims/collapses spaces")
+
+  // 전체 복사 → host clipboard, one line per note.
+  const copied = (await fake.request("copyNotes", {})) as {ok: boolean; error?: string}
+  assert.equal(copied.ok, true, "copyNotes ok")
+  const clipCall = fake.calls.filter((c) => c.api === "system.copyToClipboard").pop()
+  assert.ok(clipCall, "system.copyToClipboard called")
+  assert.equal(clipCall?.args[0], st.notes.map((n) => n.text).join("\n"), "clipboard text = notes joined by newline")
+
+  // 피클로 공유 → OS share sheet text.
+  const shared = (await fake.request("shareNotes", {title: "현장 받아쓰기"})) as {ok: boolean; error?: string}
+  assert.equal(shared.ok, true, "shareNotes ok")
+  const shareCall = fake.calls.filter((c) => c.api === "system.share").pop()
+  assert.ok(shareCall, "system.share called")
+  assert.deepEqual(shareCall?.args[0], {
+    text: st.notes.map((n) => n.text).join("\n"),
+    title: "현장 받아쓰기",
+  })
+
+  // ✕ remove, 모두 비우기, and back to the checklist tab.
+  const note1 = st.notes[1] as {id: string}
+  st = (await fake.request("removeNote", {id: note1.id})) as AppState
+  assert.equal(st.notes.length, 3)
+  st = (await fake.request("setNotesPage", {page: 5})) as AppState
+  assert.equal(st.notesPage, 0, "setNotesPage clamps to the last page")
+  st = (await fake.request("clearNotes", {})) as AppState
+  assert.equal(st.notes.length, 0)
+  lines = board(fake).lines
+  assert.equal(lines[0], "[현장 받아쓰기]  1/1  ✎ 0")
+  // empty dictation shows the header + hint again
+  st = (await fake.request("setMode", {mode: "checklist"})) as AppState
+  assert.equal(st.mode, "checklist")
+
+  // Mode + notes are persisted in the same storage record.
+  const saved = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(saved.mode, "checklist")
+  assert.ok(Array.isArray(saved.notes), "notes saved in storage")
 
   console.log(
     "smoke test OK —",

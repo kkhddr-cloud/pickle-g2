@@ -11,6 +11,23 @@ export interface ChecklistItem {
   done: boolean
 }
 
+/** One dictated line from the glasses mic (현장 받아쓰기). */
+export interface DictationNote {
+  id: string
+  text: string
+  ts: number
+}
+
+/** Glasses mode: checklist board, or field dictation. */
+export type AppMode = "checklist" | "dictate"
+
+/** Outcome of a phone-side copy / share request. */
+export interface NotesActionResult {
+  ok: boolean
+  cancelled?: boolean
+  error?: string
+}
+
 export interface PickleNotification {
   /** Phone notification id (same notification reposted keeps its id). */
   id: string
@@ -56,6 +73,14 @@ export interface AppState {
   items: ChecklistItem[]
   page: number
   visible: boolean
+  /** "checklist" (default) or "dictate" (field dictation). */
+  mode: AppMode
+  /** Dictated lines, oldest first. */
+  notes: DictationNote[]
+  /** 0 = newest page (last `pageSize` lines), 1 = the chunk before it … */
+  notesPage: number
+  /** Computed by the background before it is sent to / loaded by the UI. */
+  notesPages: number
   /** "manual" for pasted lists, "notif:<notificationId>" for a pinned notification. */
   sourceId: string | null
   notifications: PickleNotification[]
@@ -90,6 +115,17 @@ export interface Channels {
   setSettings: Rpc<{settings: Settings}, AppState>
   /** Force a fresh display.render() (used by "안경에 띄우기" / the status badge). */
   rerender: Rpc<Record<string, never>, AppState>
+
+  // Field dictation (현장 받아쓰기) — v1.0.3
+  setMode: Rpc<{mode: AppMode}, AppState>
+  updateNote: Rpc<{id: string; text: string}, AppState>
+  removeNote: Rpc<{id: string}, AppState>
+  clearNotes: Rpc<Record<string, never>, AppState>
+  setNotesPage: Rpc<{page: number}, AppState>
+  /** Copy every dictated line via the host clipboard (session.system.copyToClipboard). */
+  copyNotes: Rpc<Record<string, never>, NotesActionResult>
+  /** Open the OS share sheet with every dictated line (session.system.share). */
+  shareNotes: Rpc<{title?: string}, NotesActionResult>
 }
 
 declare global {
