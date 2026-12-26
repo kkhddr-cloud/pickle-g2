@@ -9,6 +9,9 @@
  * v1.0.5: dictation signal filters (trigger 호출어 / smart 개체·축산 / all),
  * 받아쓰기 ON/OFF ("받아쓰기 켜/꺼", "마이크 켜/꺼") and the mic badge in the
  * glasses header.
+ *
+ * v1.0.6: end-of-visit voice controls — "피클로 보내" (copyToClipboard +
+ * share) and "새로 시작" / "화면 비워" (wipe checklist + notes, 2s banner).
  */
 
 import assert from "node:assert/strict"
@@ -851,12 +854,156 @@ async function main() {
   assert.equal(filterDictation("오늘 점심 뭐 먹지", "smart"), null)
   assert.equal(filterDictation("그냥 잡담", "all"), "그냥 잡담")
 
+  // 13) v1.0.6 — end-of-visit voice controls: "피클로 보내" (shareNotes) and
+  //     "새로 시작" / "화면 비워" (clearBoard). Both are control commands:
+  //     always on (any filter, dictation ON or OFF) and never stored as notes.
+  st = (await fake.request("clearAll", {})) as AppState
+  st = (await fake.request("clearNotes", {})) as AppState
+  const endList = ["0612 수정", "0231 낭종", "0455 감정", "3745 낭종"].join("\n")
+  st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
+  assert.equal(st.items.length, 4)
+  st = (await fake.request("setSettings", {
+    settings: {...st.settings, dictateEnabled: true, dictateFilter: "trigger"},
+  })) as AppState
+  await hear(fake, "기록 3745 1624")
+  await hear(fake, "메모, 4496 1646 sf")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 2, "setup: 2 dictated notes (trigger filter)")
+
+  // "피클로 보내" → clipboard copy, then phone share sheet; notes are kept.
+  let copyCount = fake.calls.filter((c) => c.api === "system.copyToClipboard").length
+  let shareCount = fake.calls.filter((c) => c.api === "system.share").length
+  let rendersBefore2 = renderCalls(fake).length
+  await hear(fake, "피클로 보내")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 2, "피클로 보내 is not stored and keeps the notes")
+  assert.equal(st.notes[1]?.text, "4496 1646 sf")
+  assert.equal(st.items.length, 4, "피클로 보내 leaves the checklist")
+  const copyCalls = fake.calls.filter((c) => c.api === "system.copyToClipboard")
+  assert.equal(copyCalls.length, copyCount + 1, "피클로 보내 → system.copyToClipboard called")
+  assert.equal(
+    copyCalls[copyCalls.length - 1]?.args[0],
+    "[여성일]\n3745 1624\n4496 1646 sf",
+    "clipboard text = [체크리스트 제목] + memo lines",
+  )
+  const shareCalls = fake.calls.filter((c) => c.api === "system.share")
+  assert.equal(shareCalls.length, shareCount + 1, "피클로 보내 → system.share called")
+  assert.deepEqual(shareCalls[shareCalls.length - 1]?.args[0], {
+    text: "[여성일]\n3745 1624\n4496 1646 sf",
+    title: "현장 받아쓰기",
+  })
+  assert.match(st.lastVoice || "", /피클로 보냄/, "lastVoice reports the share")
+  assert.equal(renderCalls(fake).length, rendersBefore2, "share does not redraw the board")
+
+  // "메모 보내" carries the wake word 메모 — still a command, never a note "보내".
+  copyCount = fake.calls.filter((c) => c.api === "system.copyToClipboard").length
+  shareCount = fake.calls.filter((c) => c.api === "system.share").length
+  await hear(fake, "메모 보내")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 2, "메모 보내 not stored")
+  assert.equal(st.notes.some((n) => n.text.indexOf("보내") !== -1), false, "no '보내' note line")
+  assert.equal(fake.calls.filter((c) => c.api === "system.copyToClipboard").length, copyCount + 1)
+  assert.equal(fake.calls.filter((c) => c.api === "system.share").length, shareCount + 1)
+
+  // "공유해" works with dictation OFF too; no title → plain memo lines.
+  st = (await fake.request("clearAll", {})) as AppState
+  st = (await fake.request("clearNotes", {})) as AppState
+  assert.equal(st.title, "", "clearAll leaves no title")
+  await hear(fake, "기록 9104 임신")
+  await hear(fake, "받아쓰기 꺼")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 1)
+  assert.equal(st.settings.dictateEnabled, false)
+  copyCount = fake.calls.filter((c) => c.api === "system.copyToClipboard").length
+  shareCount = fake.calls.filter((c) => c.api === "system.share").length
+  await hear(fake, "공유해")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 1, "공유해 works with dictation off and is not stored")
+  const plainCopy = fake.calls.filter((c) => c.api === "system.copyToClipboard")
+  assert.equal(plainCopy.length, copyCount + 1, "공유해 → copyToClipboard")
+  assert.equal(plainCopy[plainCopy.length - 1]?.args[0], "9104 임신", "no title → plain memo lines")
+  assert.equal(fake.calls.filter((c) => c.api === "system.share").length, shareCount + 1, "공유해 → share")
+
+  // Share with nothing to send → message only, no copy/share call.
+  st = (await fake.request("clearNotes", {})) as AppState
+  copyCount = fake.calls.filter((c) => c.api === "system.copyToClipboard").length
+  shareCount = fake.calls.filter((c) => c.api === "system.share").length
+  await hear(fake, "피클로 보내")
+  st = await stateOf(fake)
+  assert.equal(st.lastVoice, "보낼 메모가 없습니다", "empty → '보낼 메모가 없습니다'")
+  assert.equal(fake.calls.filter((c) => c.api === "system.copyToClipboard").length, copyCount, "no copy when empty")
+  assert.equal(fake.calls.filter((c) => c.api === "system.share").length, shareCount, "no share when empty")
+  assert.equal(st.notes.length, 0)
+  await hear(fake, "받아쓰기 켜")
+
+  // "새로 시작" → checklist + notes wiped, 2s "✓ 화면 비움 · 새로 시작" banner.
+  st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
+  st = (await fake.request("setSettings", {
+    settings: {...st.settings, dictateEnabled: true, dictateFilter: "trigger"},
+  })) as AppState
+  await hear(fake, "기록 3745 1624")
+  await hear(fake, "기록 9104 임신")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 2)
+  assert.equal(st.items.length, 4)
+  rendersBefore2 = renderCalls(fake).length
+  await hear(fake, "새로 시작")
+  st = await stateOf(fake)
+  assert.equal(st.items.length, 0, "새로 시작 clears the checklist")
+  assert.equal(st.title, "", "새로 시작 clears the title")
+  assert.equal(st.sourceId, null, "새로 시작 clears sourceId")
+  assert.equal(st.notes.length, 0, "새로 시작 clears the dictated notes")
+  assert.equal(st.page, 0)
+  assert.equal(st.notesPage, 0)
+  assert.equal(st.lastVoice, "새로 시작 (화면 비움)")
+  assert.equal(st.notes.some((n) => n.text.indexOf("새로 시작") !== -1), false, "새로 시작 not stored")
+  assert.equal(renderCalls(fake).length, rendersBefore2 + 1, "새로 시작 renders just the banner")
+  let clearArgs = renderCalls(fake)[renderCalls(fake).length - 1]
+  let clearFrame = clearArgs[0] as Frame
+  assert.equal(clearFrame.length, 1, "banner is one element")
+  assert.equal(clearFrame[0]?.id, "board")
+  assert.equal(clearFrame[0]?.text, "✓ 화면 비움 · 새로 시작", "clear banner text on the glasses")
+  assert.equal((clearArgs[1] as {durationMs?: number} | undefined)?.durationMs, 2000, "banner auto-clears after 2s")
+  const savedClear = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(savedClear.items.length, 0, "cleared checklist saved in storage")
+  assert.equal(savedClear.notes.length, 0, "cleared notes saved in storage")
+
+  // "화면 비워" / "전체 삭제" / "초기화" — same clear, also with dictation OFF.
+  st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
+  await hear(fake, "기록 9104 임신")
+  await hear(fake, "받아쓰기 꺼")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 1)
+  assert.equal(st.settings.dictateEnabled, false)
+  await hear(fake, "화면 비워")
+  st = await stateOf(fake)
+  assert.equal(st.items.length, 0, "화면 비워 clears the checklist with dictation off")
+  assert.equal(st.notes.length, 0, "화면 비워 clears notes with dictation off")
+  assert.equal(st.lastVoice, "새로 시작 (화면 비움)")
+  clearArgs = renderCalls(fake)[renderCalls(fake).length - 1]
+  clearFrame = clearArgs[0] as Frame
+  assert.equal(clearFrame[0]?.text, "✓ 화면 비움 · 새로 시작")
+  assert.equal((clearArgs[1] as {durationMs?: number} | undefined)?.durationMs, 2000)
+
+  st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
+  await hear(fake, "전체 삭제")
+  st = await stateOf(fake)
+  assert.equal(st.items.length, 0, "전체 삭제 clears the checklist")
+  st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
+  await hear(fake, "초기화")
+  st = await stateOf(fake)
+  assert.equal(st.items.length, 0, "초기화 clears the checklist")
+  assert.equal(st.notes.length, 0)
+  await hear(fake, "받아쓰기 켜")
+  st = await stateOf(fake)
+  assert.equal(st.settings.dictateEnabled, true, "dictation back on for the next run")
+
   console.log(
     "smoke test OK —",
     renderCalls(fake).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (auto-scroll + simultaneous + v1.0.5 filters)",
+    "storage keys, unified board = 1 text element (auto-scroll + simultaneous + v1.0.5 filters + v1.0.6 voice share/clear)",
   )
 }
 

@@ -664,6 +664,52 @@ function notesPlainText(): string {
   return state.notes.map((n) => n.text).join("\n")
 }
 
+/**
+ * v1.0.6 — text sent by the glasses voice command "피클로 보내". Same lines as
+ * the UI share, prefixed with the checklist title (`[여성일]`) when there is one
+ * so Pickle knows which visit the notes belong to.
+ */
+function voiceShareText(): string {
+  const body = notesPlainText()
+  const title = state.title.trim()
+  return title ? `[${title}]\n${body}` : body
+}
+
+/**
+ * v1.0.6 — after "새로 시작" the board is empty: flash a short confirmation on
+ * the glasses (`durationMs: 2000`, auto-cleared by the host) so the user sees
+ * at a glance that the screen was wiped.
+ */
+async function flashClearedBoard(): Promise<void> {
+  const s = session
+  if (!s) return
+  if (!state.visible) {
+    await renderGlasses(true)
+    return
+  }
+  updateLayout(s)
+  cancelScheduledRetry()
+  retryCount = 0
+  const banner: RenderElement = {
+    type: "text",
+    id: BOARD_ID,
+    box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
+    text: "✓ 화면 비움 · 새로 시작",
+    style: {breakMode: "word", overflow: "ellipsis", maxLines: 1},
+  }
+  try {
+    const result = await s.display.render([banner], {durationMs: 2000})
+    // The board state is now empty → record as cleared (the banner auto-clears).
+    recordDisplayResult(result, true)
+    if (result.status === "blocked") scheduleRetry()
+  } catch (err) {
+    console.warn("[pickle-g2] display.render(cleared banner) failed", err)
+    recordDisplayResult(null, true, err)
+    scheduleRetry()
+  }
+  pushState()
+}
+
 function deleteLastNote(): boolean {
   const removed = state.notes.pop()
   if (!removed) return false
@@ -698,8 +744,60 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
 
   const res = parseVoice(spoken, state.items)
   const cmd = matchDictationCommand(spoken)
+  const s = session
 
   // ── 1) Control commands — never stored, independent of the dictation filter ──
+  // v1.0.6 "피클로 보내" / "메모 보내": copy every note to the clipboard, then
+  // open the phone share sheet (Pickle). Notes are kept until "새로 시작".
+  if (cmd === "shareNotes") {
+    if (state.notes.length === 0) {
+      state.lastVoice = "보낼 메모가 없습니다"
+      await sync(false)
+      return
+    }
+    const text = voiceShareText()
+    const n = state.notes.length
+    let copied = false
+    let shared = false
+    let cancelled = false
+    if (s) {
+      try {
+        await s.system.copyToClipboard(text)
+        copied = true
+      } catch (err) {
+        console.warn("[pickle-g2] voice copyToClipboard failed", err)
+      }
+      try {
+        const r = await s.system.share({text, title: "현장 받아쓰기"})
+        cancelled = r?.cancelled === true
+        shared = r?.success !== false && !cancelled
+      } catch (err) {
+        console.warn("[pickle-g2] voice share failed", err)
+      }
+    }
+    if (shared) state.lastVoice = `피클로 보냄 · ${n}줄 (공유 창 열림)`
+    else if (cancelled) state.lastVoice = `공유 취소 · 클립보드에 복사됨 (${n}줄)`
+    else if (copied) state.lastVoice = `클립보드에 복사됨 · ${n}줄 (공유 창 실패)`
+    else state.lastVoice = "보내기 실패 · 폰에서 피클로 공유해 주세요"
+    await sync(false)
+    return
+  }
+  // v1.0.6 "새로 시작" / "화면 비워": checklist + notes both cleared, then a
+  // 2-second "✓ 화면 비움 · 새로 시작" banner confirms the wipe on the glasses.
+  if (cmd === "clearBoard") {
+    state.notes = []
+    state.notesPage = 0
+    state.items = []
+    state.title = ""
+    state.sourceId = null
+    state.page = 0
+    state.lastChecked = null
+    state.lastVoice = "새로 시작 (화면 비움)"
+    await persist()
+    pushState()
+    await flashClearedBoard()
+    return
+  }
   if (cmd === "dictateOn" || cmd === "dictateOff") {
     const on = cmd === "dictateOn"
     const changed = state.settings.dictateEnabled !== on
@@ -839,6 +937,11 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
             "메모",
             "피클",
             "방금 삭제",
+            "피클로 보내",
+            "메모 보내",
+            "새로 시작",
+            "화면 비워",
+            "초기화",
             "임신",
             "공태",
             "무발정",

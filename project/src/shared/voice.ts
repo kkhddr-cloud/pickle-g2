@@ -15,6 +15,8 @@
  *   "되돌리기" / "방금 취소" → undo the last check
  *   "받아쓰기 켜" / "마이크 켜" → record dictation again
  *   "받아쓰기 꺼" / "마이크 꺼" → stop recording dictation (checklist commands keep working)
+ *   "피클로 보내" / "메모 보내" → copy all notes + open the phone share sheet (v1.0.6)
+ *   "새로 시작" / "화면 비워" → clear checklist + notes and show a 2s "✓ 화면 비움 · 새로 시작" (v1.0.6)
  */
 
 import type {DictateFilter} from "./channels"
@@ -30,6 +32,8 @@ export type DictateCommand =
   | "prevPage"
   | "hide"
   | "show"
+  | "shareNotes"
+  | "clearBoard"
   | null
 
 export interface VoiceResult {
@@ -228,6 +232,10 @@ const DICTATE_OFF_PHRASES = [
 ]
 const DELETE_LAST_PHRASES = ["방금삭제", "마지막삭제", "방금지워", "마지막지워", "지워", "지워줘", "삭제"]
 
+// v1.0.6 — end-of-visit controls: send the dictated notes to Pickle, or start over.
+const SHARE_PHRASES = ["피클로보내", "피클보내", "메모보내", "기록보내", "공유해", "저장하고보내"]
+const CLEAR_BOARD_PHRASES = ["새로시작", "전체삭제", "모두지워", "다지워", "화면비워", "메모비워", "초기화"]
+
 /**
  * Command phrases are matched against the space-free utterance. Short single
  * words ("지워", "삭제") must be the whole utterance; longer phrases may carry
@@ -257,6 +265,9 @@ export function matchDictationCommand(raw: string): DictateCommand {
   // OFF before ON: "받아쓰기 꺼" also contains the ON phrase "받아쓰기".
   if (matchesCmd(compact, DICTATE_OFF_PHRASES)) return "dictateOff"
   if (matchesCmd(compact, DICTATE_ON_PHRASES)) return "dictateOn"
+  // v1.0.6: "메모 보내" carries the wake word 메모 → must match here before dictation.
+  if (matchesCmd(compact, SHARE_PHRASES)) return "shareNotes"
+  if (matchesCmd(compact, CLEAR_BOARD_PHRASES)) return "clearBoard"
   if (matchesCmd(compact, DELETE_LAST_PHRASES)) return "deleteLast"
   if (matchesCmd(compact, NEXT_PHRASES)) return "nextPage"
   if (matchesCmd(compact, PREV_PHRASES)) return "prevPage"
