@@ -558,6 +558,16 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
   const want = state.settings.voiceControl === true
   if (want && !voiceUnsub) {
     try {
+      // Korean hint + boosted command words (best effort; a host may refuse).
+      void Promise.resolve(
+        s.transcription.configure({languageHints: ["ko"], vocabulary: ["완료", "취소", "해제", "되돌리기", "체크"]}),
+      ).catch((err) => {
+        console.warn("[pickle-g2] transcription.configure failed", err)
+      })
+    } catch (err) {
+      console.warn("[pickle-g2] transcription.configure failed", err)
+    }
+    try {
       voiceUnsub = s.transcription.on((data) => {
         void handleTranscription(data).catch((err) => {
           console.warn("[pickle-g2] voice command failed", err)
