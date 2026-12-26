@@ -84,6 +84,71 @@ h2 {
   color: var(--muted);
 }
 
+/* ── glasses display status badge (1 compact line) ─── */
+.display-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.display-badge:active {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.display-badge .dot {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.display-badge .badge-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.display-badge.ok {
+  color: var(--accent);
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+.display-badge.ok .dot {
+  background: var(--accent);
+}
+
+.display-badge.warn {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.display-badge.warn .dot {
+  background: #fbbf24;
+}
+
+.display-badge.bad {
+  color: var(--danger);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.display-badge.bad .dot {
+  background: var(--danger);
+}
+
 .error {
   background: rgba(248, 113, 113, 0.15);
   border: 1px solid rgba(248, 113, 113, 0.5);

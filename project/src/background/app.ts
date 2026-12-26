@@ -13,8 +13,8 @@
  * ECMAScript + the documented session.* modules are used here.
  */
 
-import type {PhoneNotificationData, RenderElement, TypedMiniappSession} from "@mentra/miniapp/background"
-import type {AppState, Channels, ChecklistItem, PickleNotification, Settings} from "../shared/channels"
+import type {PhoneNotificationData, RenderElement, RenderResult, TypedMiniappSession} from "@mentra/miniapp/background"
+import type {AppState, Channels, ChecklistItem, DisplayDiagnostics, PickleNotification, Settings} from "../shared/channels"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
 
 const STORAGE_KEY = "pickleG2.state.v1"
@@ -66,6 +66,9 @@ let pageSize = 6
 let retryCount = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 
+/** Single text element that carries the whole board (header + items). */
+const BOARD_ID = "board"
+
 function newId(prefix = ""): string {
   try {
     const c = (globalThis as {crypto?: {randomUUID?: () => string}}).crypto
@@ -91,13 +94,81 @@ function cloneState(): AppState {
 
 function updateLayout(s: TypedMiniappSession<Channels>): void {
   const d = s.capabilities?.display
-  const w = Number(d?.width) || 576
-  const h = Number(d?.height) || 288
+  const w = Number(d?.width) || Number(d?.resolution?.width) || 576
+  const h = Number(d?.height) || Number(d?.resolution?.height) || 288
   canvasW = w
   canvasH = h
   headerH = Math.max(30, Math.round(h * 0.14)) // 40 on 288
   lineH = Math.max(26, Math.round(h * 0.125)) // 36 on 288
   pageSize = Math.max(1, Math.floor((h - headerH - 2) / lineH)) // 6 on 288
+}
+
+// ---------------------------------------------------------------------------
+// Display status (capabilities + last render result) → UI badge
+// ---------------------------------------------------------------------------
+
+interface DisplayShape {
+  width: number
+  height: number
+  canPosition?: boolean
+  maxTextElements?: number
+}
+
+function readDisplayShape(s: TypedMiniappSession<Channels> | null): DisplayShape | null {
+  const d = s?.capabilities?.display
+  if (!d) return null
+  return {
+    width: Number(d.width) || Number(d.resolution?.width) || canvasW,
+    height: Number(d.height) || Number(d.resolution?.height) || canvasH,
+    canPosition: d.canPosition === undefined ? undefined : d.canPosition === true,
+    maxTextElements: typeof d.maxTextElements === "number" ? d.maxTextElements : undefined,
+  }
+}
+
+function describeDisplay(): string {
+  const s = session
+  const shape = readDisplayShape(s)
+  const diag = state.displayDiag
+  if (!shape) {
+    if (!s || s.capabilities == null) return "안경: 미연결"
+    return `안경: 화면 정보 없음 · ${canvasW}×${canvasH} 가정`
+  }
+  let out = `안경: ${shape.width}×${shape.height}`
+  if (shape.canPosition === false) out += " · 위치지정 불가"
+  if (diag?.status === "blocked") {
+    out += ` · blocked${diag.reason ? `: ${diag.reason}` : ""}`
+  } else if (diag?.status === "displayed") {
+    out += " · displayed"
+  } else if (diag?.status === "cleared") {
+    out += " · cleared"
+  }
+  if (diag?.degraded) out += " · degraded"
+  if (diag?.dropped && diag.dropped.length > 0) out += ` · dropped(${diag.dropped.join(",")})`
+  return out
+}
+
+function recordDisplayResult(result: RenderResult | null, cleared: boolean, error?: unknown): void {
+  const shape = readDisplayShape(session)
+  let status: DisplayDiagnostics["status"] | undefined
+  if (result) {
+    status = result.status === "blocked" ? "blocked" : cleared ? "cleared" : "displayed"
+  } else if (error) {
+    status = "blocked"
+  }
+  const decl: DisplayDiagnostics = {
+    ready: !!shape,
+    width: shape?.width,
+    height: shape?.height,
+    canPosition: shape?.canPosition,
+    maxTextElements: shape?.maxTextElements,
+    status,
+    reason: error instanceof Error ? error.message : result?.reason,
+    degraded: result?.degraded === true,
+    dropped: Array.isArray(result?.dropped) && result.dropped.length > 0 ? result.dropped.slice(0, 8) : undefined,
+    at: Date.now(),
+  }
+  state.displayDiag = decl
+  state.displayDebug = describeDisplay()
 }
 
 function pageCount(): number {
@@ -120,16 +191,42 @@ function scheduleRetry(): void {
   }, 2000)
 }
 
+function cancelScheduledRetry(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer)
+    retryTimer = null
+  }
+}
+
 /**
- * Draw the current page. No durationMs is passed, so the frame is pinned on
- * the glasses until we render again or clear with render([]).
+ * Draw the current page as ONE text element (id "board"): header line, a
+ * line break, then the items. Splitting the board into many positioned
+ * elements (header + item-N) can hit the host's element budget or degrade
+ * on devices that do not position elements the same way; a single text wall
+ * wraps host-side inside one box. No durationMs is passed, so the frame is
+ * pinned until we render again or clear with render([]).
  */
-async function renderGlasses(): Promise<void> {
+async function renderGlasses(notifyUi = true): Promise<void> {
   const s = session
   if (!s) return
 
+  updateLayout(s)
+
   if (!state.visible || state.items.length === 0) {
-    await s.display.render([])
+    try {
+      const result = await s.display.render([])
+      recordDisplayResult(result, true)
+      if (result.status === "blocked") scheduleRetry()
+      else {
+        retryCount = 0
+        cancelScheduledRetry()
+      }
+    } catch (err) {
+      console.warn("[pickle-g2] display.render([]) failed", err)
+      recordDisplayResult(null, true, err)
+      scheduleRetry()
+    }
+    if (notifyUi) pushState()
     return
   }
 
@@ -142,35 +239,35 @@ async function renderGlasses(): Promise<void> {
 
   const title = state.title.trim() || "체크리스트"
   const header = `${title}  ${state.page + 1}/${pages}  ✓ ${done}/${state.items.length}`
-
-  const elements: RenderElement[] = [
-    {
-      type: "text",
-      id: "header",
-      box: {x: 6, y: 0, w: canvasW - 12, h: headerH - 4},
-      text: header,
-      style: {maxLines: 1, overflow: "ellipsis", breakMode: "word"},
-    },
-  ]
-
-  for (let i = 0; i < slice.length; i++) {
-    const item = slice[i] as ChecklistItem
-    elements.push({
-      type: "text",
-      id: `item-${i}`,
-      box: {x: 6, y: headerH + i * lineH, w: canvasW - 12, h: lineH - 2},
-      text: `${item.done ? "✓" : "□"} ${item.text}`,
-      style: {maxLines: 1, overflow: "ellipsis", breakMode: "word"},
-    })
+  const lines: string[] = [header]
+  for (const item of slice) {
+    lines.push(`${item.done ? "✓" : "□"} ${item.text}`)
   }
 
-  const result = await s.display.render(elements)
-  if (result.status === "blocked") {
-    // Another miniapp owns the display right now — try again shortly.
+  const board: RenderElement = {
+    type: "text",
+    id: BOARD_ID,
+    box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
+    text: lines.join("\n"),
+    style: {breakMode: "word"},
+  }
+
+  try {
+    const result = await s.display.render([board])
+    recordDisplayResult(result, false)
+    if (result.status === "blocked") {
+      // Another miniapp owns the display right now — try again shortly.
+      scheduleRetry()
+    } else {
+      retryCount = 0
+      cancelScheduledRetry()
+    }
+  } catch (err) {
+    console.warn("[pickle-g2] display.render failed", err)
+    recordDisplayResult(null, false, err)
     scheduleRetry()
-  } else {
-    retryCount = 0
   }
+  if (notifyUi) pushState()
 }
 
 // ---------------------------------------------------------------------------
@@ -200,9 +297,9 @@ function pushState(): void {
 
 async function sync(rerender = true): Promise<AppState> {
   clampPage()
+  if (rerender) await renderGlasses(false)
   await persist()
   pushState()
-  if (rerender) await renderGlasses()
   return cloneState()
 }
 
@@ -500,6 +597,14 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     state.settings = sanitizeSettings(settings)
     return sync(false)
   })
+
+  s.ui.handle("rerender", async () => {
+    await stateReady
+    retryCount = 0
+    cancelScheduledRetry()
+    updateLayout(s)
+    return sync()
+  })
 }
 
 
@@ -544,6 +649,14 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
 
   // Lifecycle
   s.on("ready", () => {
+    updateLayout(s)
+    void stateReady.then(() => renderGlasses())
+  })
+
+  // Capabilities (display width/height/canPosition) often arrive on "ready" or
+  // later: whenever they change, re-layout and re-render so the board is not
+  // left blank from a render that happened while capabilities.display was null.
+  s.on("capabilities", () => {
     updateLayout(s)
     void stateReady.then(() => renderGlasses())
   })

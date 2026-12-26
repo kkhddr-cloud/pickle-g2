@@ -34,6 +34,21 @@ export interface Settings {
   listen: boolean
 }
 
+export interface DisplayDiagnostics {
+  /** Host reported drawable display capabilities (session.capabilities.display). */
+  ready: boolean
+  width?: number
+  height?: number
+  canPosition?: boolean
+  maxTextElements?: number
+  /** Outcome of the last display.render() call ("cleared" = rendered an empty frame). */
+  status?: "displayed" | "blocked" | "cleared"
+  reason?: string
+  degraded?: boolean
+  dropped?: string[]
+  at?: number
+}
+
 export interface AppState {
   title: string
   items: ChecklistItem[]
@@ -48,6 +63,10 @@ export interface AppState {
   /** Computed by the background before it is sent to / loaded by the UI. */
   pages: number
   pageSize: number
+  /** One-line human-readable glasses display status for the UI badge. */
+  displayDebug?: string
+  /** Structured detail behind displayDebug (capabilities + last render result). */
+  displayDiag?: DisplayDiagnostics
 }
 
 export interface Channels {
@@ -65,6 +84,8 @@ export interface Channels {
   pinNotification: Rpc<{id: string}, AppState>
   deleteNotification: Rpc<{id: string}, AppState>
   setSettings: Rpc<{settings: Settings}, AppState>
+  /** Force a fresh display.render() (used by "안경에 띄우기" / the status badge). */
+  rerender: Rpc<Record<string, never>, AppState>
 }
 
 declare global {

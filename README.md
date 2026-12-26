@@ -25,6 +25,14 @@ Even Realities G2 + MentraOS용 커스텀 미니앱. **피클(Pickle) 앱 알림
 - 같은 알림이 다시 뜨면 이미 체크한 항목의 ✓는 유지합니다.
 - 상태(목록·쪽·알림 기록·설정)는 `session.storage`에 저장되어 앱을 껐다 켜도 남습니다.
 
+## 변경사항
+
+- **v1.0.1** (2026-12-26)
+  - 안경 화면을 7개 개별 요소(`header` + `item-0..5`) 대신 **단일 `text` 요소(`id: "board"`)** 로 렌더링 (머리글 + 줄바꿈 + 항목들, `breakMode: "word"`). 호스트 element budget·구형 호스트 호환 문제로 화면이 비어 보이던 문제 대응.
+  - `display.render()` 결과(`status`·`reason`·`degraded`·`dropped`)와 `capabilities.display`(`width`·`height`·`canPosition`)를 `AppState.displayDebug` / `displayDiag`에 기록해 UI 상단 상태 배지에 한 줄로 표시 (예: `안경: 576×288 · displayed`, `안경: 미연결`, `blocked: …`).
+  - `ready`·`capabilities` 이벤트 수신 시 자동 재렌더, UI의 "안경에 띄우기"·상태 배지 탭 시 `rerender` RPC로 강제 재렌더.
+- **v1.0.0** (2026-12-26) — 최초 배포.
+
 ## 저장소 구조
 
 이 저장소의 **루트가 그대로 GitHub Pages에 배포되는 미니앱 폴더**입니다. (`main` / `(root)`)
@@ -32,7 +40,7 @@ Even Realities G2 + MentraOS용 커스텀 미니앱. **피클(Pickle) 앱 알림
 ```
 /                         ← https://kkhddr-cloud.github.io/pickle-g2/ 로 서빙되는 산출물
 ├── miniapp.json          ← 번들(zip)과 sha256을 담은 배포용 매니페스트 (pack이 생성)
-├── io.github.kkhddr_cloud.pickle_g2-1.0.0-<hash>.zip   ← 미니앱 번들
+├── io.github.kkhddr_cloud.pickle_g2-1.0.1-<hash>.zip   ← 최신 미니앱 번들 (1.0.0 zip도 versions 호환용으로 유지)
 ├── icon.png
 ├── index.html            ← 사람이 주소를 열었을 때 보는 안내 페이지
 └── project/              ← 미니앱 소스 (MentraOS Miniapp SDK)

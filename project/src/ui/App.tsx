@@ -66,12 +66,46 @@ export function App() {
   const canPrev = s.page > 0
   const canNext = s.page < pages - 1
 
-  const submitPaste = (): void => {
+  const submitPaste = async (): Promise<void> => {
     const text = pasteText.trim()
     if (!text) return
     setPasteText("")
-    void run(mentra.request("setText", {text, title: pasteTitle.trim()}))
+    try {
+      setError(null)
+      // setText already renders; ask for one more forced render so a stale or
+      // blocked frame gets retried right when the user presses the button.
+      await mentra.request("setText", {text, title: pasteTitle.trim()})
+      const next = await mentra.request("rerender", {})
+      setState(next)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
   }
+
+  const toggleVisible = async (): Promise<void> => {
+    try {
+      setError(null)
+      await mentra.request("setVisible", {visible: !s.visible})
+      const next = await mentra.request("rerender", {})
+      setState(next)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const forceRerender = (): void => {
+    void run(mentra.request("rerender", {}))
+  }
+
+  const displayDebug = s.displayDebug || "안경: 상태 확인 중"
+  const badgeTone =
+    displayDebug.indexOf("blocked") !== -1 || displayDebug.indexOf("오류") !== -1 || displayDebug.indexOf("실패") !== -1
+      ? "bad"
+      : displayDebug.indexOf("displayed") !== -1
+        ? "ok"
+        : displayDebug.indexOf("cleared") !== -1
+          ? ""
+          : "warn"
 
   const onClear = (): void => {
     if (!confirmClear) {
@@ -113,11 +147,20 @@ export function App() {
     <div className="app">
       <header className="topbar">
         <h1>피클 G2 체크리스트</h1>
+        <button
+          type="button"
+          className={`display-badge ${badgeTone}`}
+          title="눌러서 안경에 다시 띄우기"
+          onClick={forceRerender}
+        >
+          <span className="dot" />
+          <span className="badge-text">{displayDebug}</span>
+        </button>
         <div className="pills">
           <button
             type="button"
             className={`pill ${s.visible ? "on" : "off"}`}
-            onClick={() => void run(mentra.request("setVisible", {visible: !s.visible}))}
+            onClick={() => void toggleVisible()}
           >
             {s.visible ? "안경 표시 중" : "안경 숨김"}
           </button>
@@ -194,7 +237,7 @@ export function App() {
           <button
             type="button"
             className="btn"
-            onClick={() => void run(mentra.request("setVisible", {visible: !s.visible}))}
+            onClick={() => void toggleVisible()}
           >
             {s.visible ? "안경 화면 숨기기" : "안경에 다시 표시"}
           </button>
@@ -222,7 +265,7 @@ export function App() {
           onChange={(e) => setPasteText(e.target.value)}
         />
         <div className="actions">
-          <button type="button" className="btn primary" onClick={submitPaste} disabled={!pasteText.trim()}>
+          <button type="button" className="btn primary" onClick={() => void submitPaste()} disabled={!pasteText.trim()}>
             안경에 띄우기
           </button>
         </div>

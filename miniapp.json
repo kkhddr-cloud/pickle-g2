@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/@mentra/miniapp-cli/schema/miniapp.schema.json",
   "packageName": "io.github.kkhddr_cloud.pickle_g2",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "피클 G2 체크리스트",
   "description": "피클 알림과 붙여넣은 목록을 Even Realities G2 안경 화면에 고정 표시하는 체크리스트",
   "icon": "icon.png",
@@ -30,10 +30,15 @@
     }
   ],
   "bundle": {
-    "url": "io.github.kkhddr_cloud.pickle_g2-1.0.0-028c5eac.zip",
-    "sha256": "028c5eac122c91870c56924f927ad0f34b1ee8d651cb4b7e8ec48186600a978e"
+    "url": "io.github.kkhddr_cloud.pickle_g2-1.0.1-362a124a.zip",
+    "sha256": "362a124a904c28e10092e9fbd07a666ae546c1c07377ac6b169a635a7a1dc4e5"
   },
   "versions": [
+    {
+      "version": "1.0.1",
+      "url": "io.github.kkhddr_cloud.pickle_g2-1.0.1-362a124a.zip",
+      "sha256": "362a124a904c28e10092e9fbd07a666ae546c1c07377ac6b169a635a7a1dc4e5"
+    },
     {
       "version": "1.0.0",
       "url": "io.github.kkhddr_cloud.pickle_g2-1.0.0-028c5eac.zip",
