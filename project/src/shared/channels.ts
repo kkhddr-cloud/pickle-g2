@@ -127,9 +127,10 @@ export interface HistoryView {
 
 /**
  * v1.0.5 받아쓰기 신호 필터.
- *  - "smart" (v1.4.0 default): 목적·업무 명령만 — 호출어(기록/메모/피클), 농가
- *    업무 키워드(상태·감정·처치·수정·KPN 등), 소번호+KPN/여러 번호. 인사·잡담·
- *    목적 없는 단독 숫자는 거른다.
+ *  - "smart" (v1.4.0 default · v1.4.2/v1.5.0 규칙): 목적 명령어만 — 기록 명령어(기록/메모/피클/저장),
+ *    감정 · 수정 · 처치(피지·주사·사이더·지엔) · 비육 · 분만 · 일정 · 농장 [이름].
+ *    그러한 명령어가 없는 말(업무 키워드만 있는 "8787 난산" · 숫자 둘만 있는 "3745 1624" ·
+ *    인사·잡담·내비 안내·단독 숫자)은 거른다.
  *  - "trigger": only after the wake word 기록 / 메모 / 피클 (chit-chat blocked)
  *  - "all": every final utterance (v1.0.4 behaviour)
  */
@@ -182,6 +183,8 @@ export interface AppState {
   cowDbError?: string
   /** v1.1.0 — cow history overlay shown on the glasses (null = normal board). */
   history?: HistoryView | null
+  /** v1.5.0 — "농장 김창호" 로 정한 활성 농장 (조회할 때 이 농장을 우선 매칭, null = 전체 농장). */
+  activeFarm?: string | null
   /** v1.2.0 — 📄 긴 글 / 피클 답변 overlay shown on the glasses (null = none). */
   doc?: DocView | null
   /** v1.2.0 — current glasses scroll window (computed, not persisted). */

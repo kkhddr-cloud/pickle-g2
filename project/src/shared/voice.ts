@@ -379,58 +379,141 @@ export function normalizeDictation(raw: string): string {
 export const WAKE_WORDS = ["기록", "메모", "피클"]
 
 /**
- * v1.4.0 — Farm / breeding / treatment words that mark purposeful field
- * speech in "smart" mode (상태·감정·처치·수정·KPN 등 업무 맥락).
- * Any single one of these is enough — e.g. "9104 임신", "수정 있었어".
+ * v1.4.2 / v1.5.0 — "smart" 모드에서 받아쓰기로 통과하는 목적 명령어.
+ *
+ * v1.4.0에서는 농가 업무 키워드(임신·낭종·황체…)나 숫자 2개("3745 1624")만
+ * 있어도 전부 받아썼지만, v1.4.2부터는 "기록 · 감정 · 수정" 명령어가 명확히
+ * 든 발화만 통과시키고 나머지는 모두 차단한다. v1.5.0에서 아래 명령어를 더했다.
+ *
+ *  - 기록 계열(기록/메모/피클/저장…): stripRecordCommands 가 명령어를 지우고 본문만 저장
+ *  - 감정 · 수정: 들은 그대로 저장 ("3745 감정 임신" · "3745 수정 1624")
+ *  - 처치 계열: 처치 · 피지 · 주사 · 사이더 · 지엔 ("3745 처치 피지" · "8787 주사 지엔")
+ *  - 비육 · 분만: "1234 비육" · "5678 분만 암"
+ *  - 일정: "일정 내일 오후 3시 치과" → "📅 [일정] 내일 오후 3시 치과" (앞·뒤·중간)
+ *  - 농장 [이름] / 농장 해제 / 전체 농장: 활성 농장 전환 (parseFarmCommand — app.ts 가 명령으로 처리)
  */
-export const SMART_KEYWORDS = [
-  // 상태·번식·감정
-  "임신",
-  "공태",
-  "수태",
-  "불임",
-  "무발정",
-  "발정",
-  "재감정",
-  "감정",
-  "낭종",
-  "난소",
-  "배란",
-  "황체",
-  "난포",
-  "유산",
-  "분만",
-  "난산",
-  "후산",
-  "케톤",
-  "특이사항",
-  // 처치·수정
-  "수정",
-  "치료",
-  "주사",
-  "처치",
-  "투약",
-  "소독",
-  "봉합",
-  "제왕절개",
-  "동결",
-  "해동",
-  "정액",
-  "sf",
-  "f",
-  "kpn",
-]
-
-/** STT often hears the Latin letters at the end of a line as Korean syllable names. */
-const KEYWORD_ALIASES: Record<string, string[]> = {
-  sf: ["에스에프"],
-  f: ["에프"],
-  kpn: ["케이피엔", "케이피앤"],
-}
+export const SMART_COMMANDS = ["감정", "수정", "처치", "피지", "주사", "사이더", "지엔", "비육", "분만"]
 
 /** Korean wake words / digits are compared without spaces ("케이 피 엔" → "케이피엔"). */
 function compactKo(s: string): string {
   return (s || "").replace(/\s+/g, "")
+}
+
+/** v1.5.0 — 일정(개인 일정) 명령 단어. 문장 앞·뒤·중간 어디에 있어도 인식한다. */
+const SCHEDULE_WORDS = new Set([
+  "일정",
+  "일정을",
+  "일정은",
+  "일정에",
+  "일정도",
+  "일정좀",
+  "일정해",
+  "일정해줘",
+  "일정해줘요",
+  "일정기록",
+  "일정기록해",
+  "일정기록해줘",
+])
+
+/** Does the already-normalized utterance carry the 일정 command word? */
+export function isScheduleCommand(normalized: string): boolean {
+  const toks = (normalized || "").trim().split(/\s+/).filter(Boolean)
+  for (const t of toks) {
+    if (SCHEDULE_WORDS.has(t)) return true
+  }
+  return false
+}
+
+/**
+ * v1.5.0 — "일정 내일 오후 3시 치과" · "내일 오후 3시 치과 일정" →
+ * "📅 [일정] 내일 오후 3시 치과". 일정 명령어가 없거나 본문이 비면 null.
+ */
+export function formatScheduleNote(normalized: string): string | null {
+  const toks = (normalized || "").trim().split(/\s+/).filter(Boolean)
+  let found = false
+  const rest: string[] = []
+  for (const t of toks) {
+    if (SCHEDULE_WORDS.has(t)) {
+      found = true
+      continue
+    }
+    rest.push(t)
+  }
+  if (!found) return null
+  const body = rest.join(" ").trim()
+  return body ? `📅 [일정] ${body}` : null
+}
+
+export type FarmCommand = {type: "set"; farm: string} | {type: "reset"}
+
+/** 농장 이름이 아닌 동작 단어 — 이런 말만 들리면 농장명으로 보지 않는다. */
+const FARM_STOPWORDS = new Set([
+  "해제",
+  "해제해",
+  "해제해줘",
+  "전체",
+  "리셋",
+  "초기화",
+  "끄기",
+  "꺼",
+  "켜기",
+  "변경",
+  "바꿔",
+  "바꾸기",
+  "설정",
+  "모드",
+  "선택",
+  "없음",
+  "없애",
+  "취소",
+])
+
+/**
+ * v1.5.0 — "농장 [이름]" · "농장 해제" · "전체 농장" 명령 파싱.
+ *  - "농장 김창호" / "농장김창호" / "김창호 농장" → {type:"set", farm:"김창호"}
+ *  - "농장 해제" · "농장 전체" · "전체 농장" · "농장 초기화" → {type:"reset"}
+ * 숫자가 들어 있으면(예: "농장 4496"·"농장 김창호 조회 4496") 농장 명령이
+ * 아니므로 null. "농장명 …" 도 제외한다.
+ */
+export function parseFarmCommand(raw: string): FarmCommand | null {
+  // 「기록 농장 김창호」·「농장 김창호 기록해줘」처럼 기록 명령어가 붙어도 농장 명령으로 본다.
+  const text = stripRecordCommands(normalizeDictation(raw)).text
+  if (!text) return null
+  const compact = compactKo(text)
+  if (
+    compact === "전체농장" ||
+    compact === "전체농장으로" ||
+    compact === "농장전체" ||
+    compact === "농장전체로" ||
+    compact === "농장해제" ||
+    compact === "농장해제해" ||
+    compact === "농장해제해줘" ||
+    compact === "농장취소" ||
+    compact === "농장리셋" ||
+    compact === "농장초기화"
+  ) {
+    return {type: "reset"}
+  }
+  const toks = text.split(/\s+/).filter(Boolean)
+  let farm = ""
+  if (toks[0] === "농장") {
+    farm = toks.slice(1).join(" ").trim()
+  } else if (toks[0].indexOf("농장명") === 0) {
+    return null
+  } else if (text.indexOf("농장") === 0) {
+    farm = text.slice(2).trim()
+  } else if (toks.length >= 2 && toks[toks.length - 1] === "농장") {
+    farm = toks.slice(0, -1).join(" ").trim()
+  }
+  if (!farm) return null
+  const farmToks = farm.split(/\s+/).filter(Boolean)
+  const farmC = compactKo(farm)
+  if (FARM_STOPWORDS.has(farmC) || FARM_STOPWORDS.has(farmToks[farmToks.length - 1] as string)) {
+    return {type: "reset"}
+  }
+  if (/\d/.test(farm)) return null
+  if (farm.length > 20) return null
+  return {type: "set", farm}
 }
 
 /** 3–4 digit cow numbers inside an already-normalized utterance. */
@@ -544,37 +627,27 @@ export function stripWakeWord(normalized: string): string | null {
 }
 
 /**
- * v1.4.0 — "smart" mode signal: does the utterance carry a clear purpose?
+ * v1.4.2 / v1.5.0 — "smart" 모드 통과 신호: 발화에 허용된 목적 명령어가 있는가?
  *
- * Accepted (목적·업무 맥락):
- *  - a farm/breeding/treatment keyword (SMART_KEYWORDS, incl. sf/f/KPN);
- *  - two or more 3–4 digit numbers (소번호 + KPN, or several cow numbers).
- * Rejected (목적 없는 잡담):
- *  - a bare single number with no context ("0231", "2026년에 …") — use the
- *    checklist check command or history lookup for a bare number instead;
- *  - greetings, interjections and everyday talk ("응", "그래", "밥 먹었어",
- *    "오늘 날씨 좋네").
+ * 통과 (SMART_COMMANDS · 일정):
+ *  - 감정 · 수정 · 처치 · 피지 · 주사 · 사이더 · 지엔 · 비육 · 분만
+ *  - 일정 ("일정 내일 오후 3시 치과" → 📅 [일정] …)
+ * 기록 계열 명령(기록/메모/피클/저장…)은 stripRecordCommands 가 따로 처리하고,
+ * 농장 [이름] 은 parseFarmCommand 로 app.ts 가 명령으로 처리한다.
  *
- * (A wake word at the start of the utterance is handled in filterDictation.)
+ * 차단 (v1.4.0 과 달라진 점):
+ *  - 업무 키워드만 있는 말("8787 난산") · 숫자 둘만 있는 말("3745 1624") ·
+ *    "9104 임신" · "에프" 같은 말은 명령어가 없으므로 받아쓰지 않는다.
+ *  - 인사·감탄사·일상 대화("응", "그래", "밥 먹었어", "오늘 날씨 좋네")도 차단.
  */
-export function hasDictationSignal(normalized: string): boolean {
+export function hasSmartCommand(normalized: string): boolean {
   const text = (normalized || "").trim()
   if (!text) return false
-  const lower = text.toLowerCase()
-  const toks = lower.split(/\s+/)
-  const compactLower = compactKo(lower)
-  for (const kw of SMART_KEYWORDS) {
-    if (/^[a-z]+$/.test(kw)) {
-      if (toks.indexOf(kw) !== -1) return true
-      const aliases = KEYWORD_ALIASES[kw]
-      if (aliases && aliases.some((a) => compactLower.indexOf(compactKo(a)) !== -1)) return true
-    } else if (lower.indexOf(kw) !== -1) {
-      return true
-    }
+  const compactLower = compactKo(text).toLowerCase()
+  for (const kw of SMART_COMMANDS) {
+    if (compactLower.indexOf(kw) !== -1) return true
   }
-  // 소번호 + KPN / 여러 소번호처럼 숫자가 둘 이상이면 업무 발화로 본다.
-  if (dictationNumbers(text).length >= 2) return true
-  return false
+  return isScheduleCommand(text)
 }
 
 /**
@@ -701,12 +774,13 @@ export function stripRecordCommands(normalized: string): RecordStrip {
 /**
  * Decide what one final utterance contributes to the dictation notes.
  * Returns the text to save, or null when the filter blocks it.
- *   - 기록 명령어(앞·뒤·중간: 기록/메모/저장…)는 어느 필터에서도 명확한 명령 —
+ *   - 기록 명령어(앞·뒤·중간: 기록/메모/피클/저장…)는 어느 필터에서도 명확한 명령 —
  *     명령어만 지운 메모 본문을 저장하고, 본문이 비면 null.
- *   - trigger: only with a wake word; the wake word is stripped
- *   - smart (default): wake word/record command, or a clear purpose signal —
- *     farm keyword or two+ numbers (소번호+KPN).
+ *   - trigger: only with a wake word / 기록 명령어; the wake word is stripped
+ *   - smart (v1.4.2 · v1.5.0 default): 기록 명령어 · 감정 · 수정 · 처치(피지·주사·
+ *     사이더·지엔) · 비육 · 분만 · 일정 명령어가 든 발화만 통과. 그 외는 모두 차단.
  *   - all: every utterance (기록 명령어가 있으면 그 명령어만 지우고 저장)
+ *   - 일정 명령은 어느 필터든 "📅 [일정] 본문" 으로 저장한다.
  */
 export function filterDictation(spoken: string, filter: DictateFilter): string | null {
   const text = normalizeDictation(spoken)
@@ -715,11 +789,22 @@ export function filterDictation(spoken: string, filter: DictateFilter): string |
   // 명시적 호출어(기록/메모/피클)로 시작한 발화만 예외.
   if (filter === "smart" && !startsWithWakeWord(text) && isNavigationChatter(text)) return null
   const stripped = stripRecordCommands(text)
-  if (stripped.found) return stripped.text || null
-  if (filter === "all") return text
+  if (stripped.found) {
+    const body = stripped.text
+    if (!body) return null
+    // v1.5.0 — "기록 일정 내일 3시 약속" → "📅 [일정] 내일 3시 약속"
+    return isScheduleCommand(body) ? formatScheduleNote(body) : body
+  }
+  if (filter === "all") {
+    // v1.5.0 — 전부 받아쓰기에서도 일정 명령은 일정 메모 형식으로 저장.
+    if (isScheduleCommand(text)) return formatScheduleNote(text)
+    return text
+  }
   if (filter === "trigger") return null
-  // smart: purpose signals (farm keyword, 소번호+KPN처럼 숫자 2개 이상).
-  return hasDictationSignal(text) ? text : null
+  // smart (v1.4.2 · v1.5.0): 목적 명령어(감정·수정·처치·피지·주사·사이더·지엔·비육·분만·일정)만 통과.
+  if (!hasSmartCommand(text)) return null
+  if (isScheduleCommand(text)) return formatScheduleNote(text)
+  return text
 }
 
 // ---------------------------------------------------------------------------

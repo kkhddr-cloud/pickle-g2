@@ -59,6 +59,7 @@ import {
   matchDictationCommand,
   normalizeDictation,
   parseCowLookup,
+  parseFarmCommand,
   parseVoice,
   type DictateCommand,
 } from "../shared/voice"
@@ -89,8 +90,9 @@ const DEFAULT_SETTINGS: Settings = {
   listen: true,
   voiceControl: true,
   dictateEnabled: true,
-  // v1.4.0 — 기본은 목적·업무 명령만(자동): 호출어(기록/메모/피클)·농가 키워드·
-  // 소번호+KPN 같은 업무 맥락만 받아쓰고, 인사·잡담·단독 숫자는 거른다.
+  // v1.4.0 — 기본은 목적 명령어만(자동): v1.4.2부터 기록·감정·수정(그리고 v1.5.0
+  // 처치·피지·주사·사이더·지엔·비육·분만·일정·농장) 명령어가 든 말만 받아쓰고,
+  // 업무 키워드만 있거나 숫자만 있는 말·인사·잡담·단독 숫자는 거른다.
   dictateFilter: "smart",
   // v1.1.0: DB가 로드돼 있으면 체크리스트에 없는 4자리 숫자 단독 발화도 이력 조회.
   cowBareLookup: true,
@@ -138,6 +140,7 @@ function freshState(): AppState {
     pages: 1,
     pageSize: 6,
     cowDb: null,
+    activeFarm: null,
     history: null,
     doc: null,
     scroll: null,
@@ -549,6 +552,9 @@ function buildBoardHeader(info: ScrollInfo): string {
   if (indicator && textWidth(header + indSuffix + mic) <= LINE_MAX_UNITS) header += indSuffix
   // While scrolling the `[w/n]` indicator is part of the row; the mic badge still goes in when it fits.
   if (textWidth(header + mic) <= (indicator ? LINE_MAX_UNITS : HEADER_MAX_UNITS)) header += mic
+  // v1.5.0 — 활성 농장이 있으면 머리글 끝에 `🏠 [농장]` 을 붙인다 (여유가 있을 때만).
+  const farmTag = state.activeFarm ? ` · 🏠${state.activeFarm}` : ""
+  if (farmTag && textWidth(header + farmTag) <= (indicator ? LINE_MAX_UNITS : HEADER_MAX_UNITS)) header += farmTag
   return fitLine(header)
 }
 
@@ -586,7 +592,10 @@ function buildGlassView(): GlassView | null {
     // v1.4.0 — 내용이 다 비어도 안경이 꺼진 것처럼 보이지 않도록 대기 보드를 띄운다.
     // ("화면 숨겨"로 state.visible=false 일 때 만 render([]) 로 완전히 지운다.)
     const flash = voiceFlashHeader()
-    const header = flash || fitLine(`피클 G2 · ${dictateBadge()}`)
+    const idleBase = `피클 G2 · ${dictateBadge()}`
+    const idleFarm = state.activeFarm ? ` · 🏠${state.activeFarm}` : ""
+    const idleHeader = idleFarm && textWidth(idleBase + idleFarm) <= HEADER_MAX_UNITS ? idleBase + idleFarm : idleBase
+    const header = flash || fitLine(idleHeader)
     const rows: ViewRow[] = [{text: fitLine(IDLE_LINE)}]
     const idleInfo = scrollInfoFor(rows.length, viewport, 0)
     return {kind: "board", header, rows, viewport, info: idleInfo}
@@ -938,7 +947,7 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
     }
     const settings = sanitizeSettings(parsed.settings ?? base.settings)
     // v1.4.0 — one-time migration: v1.3.0's stored default was trigger; move it
-    // to the new default smart (목적·업무 명령만(자동)) unless the user picks again.
+    // to the new default smart (기록·감정·수정만 (자동)) unless the user picks again.
     try {
       const migrated = await s.storage.get(FILTER_MIGRATION_KEY)
       if (!migrated) {
@@ -963,6 +972,9 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       pages: 1,
       pageSize,
+      // v1.5.0 — "농장 김창호" 로 정한 활성 농장 (조회할 때 이 농장을 우선 매칭).
+      activeFarm:
+        typeof parsed.activeFarm === "string" && parsed.activeFarm.trim() ? parsed.activeFarm.trim() : null,
       doc: null,
       scroll: null,
     }
@@ -1225,7 +1237,7 @@ function checklistHasNumber(number: string): boolean {
 }
 
 /** Look up a cow number and pin its history on the glasses (or a no-DB / no-match message). */
-async function showCowHistory(number: string, farm?: string | null): Promise<void> {
+async function showCowHistory(number: string, farm?: string | null, opts?: {preferFarm?: boolean}): Promise<void> {
   const n = (number || "").trim()
   const today = todayISO()
   const farmName = (farm || "").trim() || null
@@ -1242,16 +1254,29 @@ async function showCowHistory(number: string, farm?: string | null): Promise<voi
     }
     state.lastVoice = "이력 DB 없음 · 폰에서 파일 불러오기"
   } else {
-    const {matches, total} = searchCows(cowDb, n, farmName, 4)
+    let res = searchCows(cowDb, n, farmName, 4)
+    let usedFarm = farmName
+    // v1.5.0 — 활성 농장(🏠)을 우선 매칭하다가 없으면 전체 농장에서 다시 찾는다.
+    if (res.total === 0 && opts?.preferFarm && farmName) {
+      const all = searchCows(cowDb, n, null, 4)
+      if (all.total > 0) {
+        res = all
+        usedFarm = null
+      }
+    }
     view = {
       n,
-      farm: farmName,
-      matches,
-      total,
+      farm: usedFarm,
+      matches: res.matches,
+      total: res.total,
       at: Date.now(),
-      lines: historyLines({n, farm: farmName, matches, total}, today),
+      lines: historyLines({n, farm: usedFarm, matches: res.matches, total: res.total}, today),
     }
-    state.lastVoice = total === 0 ? `이력: ${n} 등록된 개체 없음` : `이력: ${n} · ${total}건`
+    if (res.total === 0) {
+      state.lastVoice = usedFarm ? `이력: ${n} · ${usedFarm} 등록된 개체 없음` : `이력: ${n} 등록된 개체 없음`
+    } else {
+      state.lastVoice = `이력: ${n} · ${res.total}건${usedFarm ? ` · ${usedFarm}` : ""}`
+    }
   }
   state.history = view
   state.doc = null
@@ -1368,7 +1393,10 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     const again = parseCowLookup(spoken, farmNamesOf(cowDb))
     if (again) {
       // 이력 화면에서 번호를 다시 말하면(단독 4자리 포함) 그 개체로 이어서 조회.
-      await showCowHistory(again.number, again.farm)
+      // v1.5.0 — 농장을 안 붙였으면 활성 농장(🏠)을 우선 매칭.
+      await showCowHistory(again.number, again.farm || state.activeFarm || null, {
+        preferFarm: !again.farm && !!state.activeFarm,
+      })
       return
     }
     // 다른 발화는 이력 화면을 닫고 기존 보드에서 처리한다.
@@ -1390,7 +1418,10 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
         state.settings.cowBareLookup !== false &&
         !checklistHasNumber(lookup.number)
       if (lookup.explicit || allowBare) {
-        await showCowHistory(lookup.number, lookup.farm)
+        // v1.5.0 — "농장 김창호" 로 정한 활성 농장은 농장을 안 붙인 조회에서 우선 매칭.
+        await showCowHistory(lookup.number, lookup.farm || state.activeFarm || null, {
+          preferFarm: !lookup.farm && !!state.activeFarm,
+        })
         return
       }
     }
@@ -1444,6 +1475,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     state.lastChecked = null
     state.doc = null
     state.history = null
+    // v1.5.0 — 새로 시작은 새 현장 기록이므로 활성 농장도 해제한다.
+    state.activeFarm = null
     resetScroll()
     state.lastVoice = "새로 시작 (화면 비움)"
     await persist()
@@ -1495,6 +1528,27 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
       state.lastVoice = "지울 받아쓰기 없음"
       await sync(false)
     }
+    return
+  }
+
+  // ── 1.5) v1.5.0 — "농장 [이름]" · "농장 해제" · "전체 농장": 활성 농장 전환 ──
+  // 제어 명령처럼 받아쓰기 필터와 무관하게 항상 동작하고, 메모에는 구분선
+  // `=== [농장] ===` 을 한 줄 남긴다 (받아쓰기 ON일 때만).
+  const farmCmd = parseFarmCommand(spoken)
+  if (farmCmd) {
+    if (farmCmd.type === "set") {
+      state.activeFarm = farmCmd.farm
+      if (state.settings.dictateEnabled) appendNote(`=== ${farmCmd.farm} ===`)
+      else clearVoiceFlash()
+      state.lastVoice = `🏠 농장: ${farmCmd.farm} — 이제 ${farmCmd.farm} 우선 조회`
+    } else {
+      const had = state.activeFarm
+      state.activeFarm = null
+      if (state.settings.dictateEnabled && had) appendNote("=== 전체 농장 ===")
+      else clearVoiceFlash()
+      state.lastVoice = had ? "🏠 농장 해제 — 전체 농장에서 조회" : "🏠 이미 전체 농장에서 조회 중"
+    }
+    await sync()
     return
   }
 
@@ -1569,7 +1623,7 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
 }
 
 function dictateFilterLabel(f: DictateFilter): string {
-  if (f === "smart") return "목적·업무 명령만(자동)"
+  if (f === "smart") return "기록·감정·수정만 (자동)"
   if (f === "all") return "전부 받아쓰기"
   return '호출어 "기록/메모"'
 }
@@ -1920,7 +1974,9 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     if (!q) return cloneState()
     const look = parseCowLookup(q, farmNamesOf(cowDb))
     let num = look ? look.number : ""
-    const farm = look ? look.farm : null
+    // v1.5.0 — 농장을 안 적은 조회는 활성 농장(🏠)을 우선 매칭.
+    const explicitFarm = look ? look.farm : null
+    const farm = explicitFarm || state.activeFarm || null
     if (!num) {
       const m = /\d{3,4}/.exec(q.replace(/\s+/g, ""))
       num = m ? m[0] : ""
@@ -1930,7 +1986,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
       pushState()
       return cloneState()
     }
-    await showCowHistory(num, farm)
+    await showCowHistory(num, farm, {preferFarm: !explicitFarm && !!state.activeFarm})
     return cloneState()
   })
 

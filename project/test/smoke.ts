@@ -32,11 +32,16 @@
  * interim 표시 (🎙 듣는 중).
  *
  * v1.4.0: 안경 머리글 음성 피드백(듣는 중 🎙 4초 · 필터됨 3초), 📝 받아쓰기 줄 구분
- * + bothShown()에서도 새 줄 자동 하단 스크롤, 기본 필터 smart(목적·업무 명령만 —
- * 기록 명령어 앞·뒤·중간, 농가 업무 키워드, 소번호+KPN / 내비게이션 블랙리스트 /
- * 400m·60km 같은 단위 숫자 제외), 대기 보드(빈 화면 대신 항상 표시,
- * "화면 숨겨"일 때만 render([])), clearBoard 후 새 명령에서 능동 render()(no
+ * + bothShown()에서도 새 줄 자동 하단 스크롤, 기본 필터 smart, 대기 보드(빈 화면 대신
+ * 항상 표시, "화면 숨겨"일 때만 render([])), clearBoard 후 새 명령에서 능동 render()(no
  * ifDisplayToken) 검증.
+ *
+ * v1.4.2: smart 필터를 기록·감정·수정 명령어만 통과하도록 축소 (업무 키워드만 있는
+ * "8787 난산"·숫자 둘만 있는 "3745 1624" 는 필터됨).
+ *
+ * v1.5.0: smart 명령어 확장 — 처치 계열(처치·피지·주사·사이더·지엔) · 비육 · 분만 ·
+ * 일정(→ 📅 [일정] …) · 농장 [이름](활성 농장: === 구분선 + 머리글 🏠 + 조회 우선 매칭,
+ * 농장 해제/전체 농장 초기화).
  */
 
 import assert from "node:assert/strict"
@@ -47,12 +52,15 @@ import {parseCowDb, searchCows, todayISO} from "../src/shared/cowdb"
 import {
   dictationNumbers,
   filterDictation,
+  formatScheduleNote,
   isHistoryClose,
   isNavigationChatter,
+  isScheduleCommand,
   isScrollCommand,
   matchDictationCommand,
   normalizeDictation,
   parseCowLookup,
+  parseFarmCommand,
   stripRecordCommands,
 } from "../src/shared/voice"
 import {HEADER_MAX_UNITS, LINE_MAX_UNITS, scrollInfoFor, textWidth as emWidth, wrapText} from "../src/shared/scroll"
@@ -884,14 +892,14 @@ async function main() {
   assert.equal(st.settings.dictateEnabled, true, "마이크 켜 → dictation on")
   assert.match(board(fake).lines[0], /🎙대기$/)
 
-  // smart: only 3–4 digit numbers or farm keywords get through.
+  // smart (v1.4.2 · v1.5.0 default): only 목적 명령어가 명확히 든 말만 듣는다 —
+  // 기록 명령어, 감정, 수정, 처치 계열(처치·피지·주사·사이더·지엔), 비육, 분만, 일정. 
+  // 업무 키워드만 있거나 숫자만 있는 말("8787 난산" · "0231 임신" · "3745 1624")은
+  // 모두 걸러지고, 안경 머리글에 `🎙 필터됨: …` 이 3초 띄워진다.
   st = (await fake.request("clearNotes", {})) as AppState
   st = (await fake.request("setSettings", {settings: {...st.settings, dictateEnabled: true, dictateFilter: "smart"}})) as AppState
   assert.match(board(fake).lines[0], /🎙자동$/, "header badge shows 자동 (smart)")
 
-  // smart (v1.4.0 default): only clear-purpose speech — wake/record commands,
-  // farm keywords or 소번호+KPN (2+ numbers). Greetings and bare single numbers
-  // are blocked, and the glasses header flashes `🎙 필터됨: …` for 3 seconds.
   await hear(fake, "안녕 오늘 점심 뭐 먹지")
   st = await stateOf(fake)
   assert.equal(st.notes.length, 0, "smart: chit-chat ignored")
@@ -910,49 +918,64 @@ async function main() {
   await expireVoiceFlashForTest()
   await fake.settled(20)
 
-  // A bare single number with no context is not a purposeful command in smart mode.
-  await hear(fake, "0231")
-  st = await stateOf(fake)
-  assert.equal(st.notes.length, 0, "smart: a bare number without context is filtered")
-  assert.equal(st.items[1]?.done, false, "smart: bare number does not auto-check by itself")
-  assert.equal(board(fake).lines[0], "🎙 필터됨: 0231")
-  await expireVoiceFlashForTest()
-  await fake.settled(20)
+  // v1.4.2 — 기록·감정·수정 명령어가 없는 말은 업무 키워드·숫자가 있어도 모두 차단.
+  const filteredLines = [
+    "0231",
+    "0231 임신",
+    "3745 1624",
+    "8787 난산",
+    "9104 임신",
+    "4496 1646 sf",
+    "9010 무발정",
+    "9021 치료",
+    "9022 f",
+    "에프",
+    "3 7 4 5",
+  ]
+  for (const line of filteredLines) {
+    await hear(fake, line)
+    st = await stateOf(fake)
+    assert.equal(st.notes.length, 0, `v1.4.2 smart: "${line}" has no 기록/감정/수정 command → filtered`)
+    assert.equal(st.items[1]?.done, false, `v1.4.2 smart: "${line}" does not auto-check the checklist`)
+    assert.equal(board(fake).lines[0], `🎙 필터됨: ${line}`, `v1.4.2 smart: filtered line flashes in the header: ${line}`)
+    await expireVoiceFlashForTest()
+    await fake.settled(20)
+  }
 
-  await hear(fake, "0231 임신")
+  // 감정 명령은 들은 그대로 저장되고, 번호가 체크리스트와 맞으면 자동 체크된다.
+  await hear(fake, "0231 감정 임신")
   st = await stateOf(fake)
-  assert.equal(st.notes.length, 1, "smart: cow number + status keyword passes")
-  assert.equal(st.notes[0]?.text, "0231 임신")
-  assert.equal(st.items[1]?.done, true, "smart: number + keyword line auto-checks the checklist item")
+  assert.equal(st.notes.length, 1, "v1.4.2 smart: 감정 command passes")
+  assert.equal(st.notes[0]?.text, "0231 감정 임신")
+  assert.equal(st.items[1]?.done, true, "smart: 감정 line auto-checks the matching checklist item")
   assert.equal(st.voiceFiltered ?? null, null, "a stored line clears the filtered hint")
 
-  // Cow number + KPN (two 3–4 digit numbers) is purposeful too.
-  await hear(fake, "3745 1624")
-  st = await stateOf(fake)
-  assert.equal(st.notes.length, 2, "smart: number + KPN (two numbers) passes")
-  assert.equal(st.notes[1]?.text, "3745 1624")
-
-  const smartLines = ["9104 임신", "4496 1646 sf", "1234 공태 피지", "9010 무발정", "9020 재감정", "9021 치료", "9022 f"]
+  const smartLines = [
+    "3745 수정 1624",
+    "8787 감정 공태",
+    "1234 분할 수정",
+    "감정 1234 O",
+    "수정 8787 1696",
+    "3745 처치 피지",
+    "8787 주사 지엔",
+    "1234 비육",
+    "5678 분만 암",
+    "9020 재감정",
+  ]
   for (const line of smartLines) await hear(fake, line)
   st = await stateOf(fake)
   assert.deepEqual(
     st.notes.map((n) => n.text),
-    ["0231 임신", "3745 1624", ...smartLines],
-    "smart: numbers + farm keywords pass",
+    ["0231 감정 임신", ...smartLines],
+    "v1.4.2/v1.5.0 smart: 감정·수정·처치·비육·분만 command lines pass as heard",
   )
-
-  await hear(fake, "에프")
-  await hear(fake, "수정 있었어")
-  st = await stateOf(fake)
-  assert.equal(st.notes[st.notes.length - 2]?.text, "에프", "smart: 에프 → f alias passes")
-  assert.equal(st.notes[st.notes.length - 1]?.text, "수정 있었어", "smart: farm keyword without a number passes")
   const smartCount = st.notes.length
   await hear(fake, "배고프다")
   await hear(fake, "화면")
   st = await stateOf(fake)
   assert.equal(st.notes.length, smartCount, "smart: more chit-chat ignored")
 
-  // smart: checklist 완료 still works without a number/keyword and leaves a note.
+  // smart: checklist 완료 still works without a command word and leaves a note.
   await hear(fake, "0612 완료")
   st = await stateOf(fake)
   assert.equal(st.items[0]?.done, true)
@@ -1001,12 +1024,8 @@ async function main() {
   assert.equal(filterDictation("3745 1624", "trigger"), null, "trigger blocks a line without a wake word")
   assert.equal(filterDictation("기록", "trigger"), null, "wake word alone → nothing")
   assert.equal(filterDictation("3 7 4 5", "smart"), null, "smart: a bare single number (even joined digits) is blocked")
-  assert.equal(filterDictation("9104 임신", "smart"), "9104 임신")
-  assert.equal(filterDictation("f", "smart"), "f")
   assert.equal(filterDictation("오늘 점심 뭐 먹지", "smart"), null)
   assert.equal(filterDictation("그냥 잡담", "all"), "그냥 잡담")
-  // v1.4.0 smart criteria: purpose only.
-  assert.equal(filterDictation("3745 1624", "smart"), "3745 1624", "smart: 소번호 + KPN (two numbers) passes")
   assert.equal(filterDictation("3745", "smart"), null, "smart: bare single number with no context blocked")
   assert.equal(filterDictation("2026년에 만나자", "smart"), null, "smart: a year in chit-chat is not a cow number")
   assert.equal(filterDictation("응", "smart"), null, "smart: interjection blocked")
@@ -1014,6 +1033,52 @@ async function main() {
   assert.equal(filterDictation("밥 먹었어", "smart"), null, "smart: daily talk blocked")
   assert.equal(filterDictation("오늘 날씨 좋네", "smart"), null, "smart: daily talk blocked")
   assert.equal(filterDictation("기록 낭종 생겼어", "smart"), "낭종 생겼어", "smart: wake word works and is stripped")
+  assert.equal(isScheduleCommand("일정 내일 오후 3시 치과"), true, "isScheduleCommand: leading 일정")
+  assert.equal(isScheduleCommand("내일 오후 3시 치과 일정"), true, "isScheduleCommand: trailing 일정")
+  assert.equal(isScheduleCommand("내일 오후 3시 치과"), false, "isScheduleCommand: no 일정")
+  assert.equal(formatScheduleNote("일정 내일 오후 3시 치과"), "📅 [일정] 내일 오후 3시 치과")
+  assert.equal(formatScheduleNote("일정"), null, "formatScheduleNote: empty body → null")
+  // v1.4.2 smart: 기록·감정·수정만 통과 — 업무 키워드만/숫자만 있는 말은 모두 차단.
+  assert.equal(filterDictation("9104 임신", "smart"), null, "v1.4.2: farm keyword alone (임신) is filtered")
+  assert.equal(filterDictation("f", "smart"), null, "v1.4.2: f alias alone is filtered")
+  assert.equal(filterDictation("3745 1624", "smart"), null, "v1.4.2: two numbers alone are filtered")
+  assert.equal(filterDictation("8787 난산", "smart"), null, "v1.4.2: number + 난산 without a command is filtered")
+  assert.equal(filterDictation("3745 감정 임신", "smart"), "3745 감정 임신", "v1.4.2: 감정 command passes")
+  assert.equal(filterDictation("8787 감정 공태", "smart"), "8787 감정 공태", "v1.4.2: 감정 command passes")
+  assert.equal(filterDictation("감정 1234 O", "smart"), "감정 1234 O", "v1.4.2: 감정 command first passes")
+  assert.equal(filterDictation("3745 수정 1624", "smart"), "3745 수정 1624", "v1.4.2: 수정 command passes")
+  assert.equal(filterDictation("수정 8787 1696", "smart"), "수정 8787 1696", "v1.4.2: 수정 command first passes")
+  assert.equal(filterDictation("1234 분할 수정", "smart"), "1234 분할 수정", "v1.4.2: 수정 command at the end passes")
+  assert.equal(filterDictation("수정 있었어", "smart"), "수정 있었어", "v1.4.2: 수정 command without a number passes")
+  assert.equal(filterDictation("3745 감정 임신", "trigger"), null, "trigger still needs a wake word")
+  assert.equal(filterDictation("기록 3745 감정", "trigger"), "3745 감정", "trigger with 기록 + 감정 works")
+  assert.equal(filterDictation("8787 난산", "all"), "8787 난산", "all still stores everything")
+  // v1.5.0 smart additions: 처치 계열 · 비육 · 분만 · 일정.
+  assert.equal(filterDictation("3745 처치 피지", "smart"), "3745 처치 피지", "v1.5.0: 처치 command passes")
+  assert.equal(filterDictation("8787 주사 지엔", "smart"), "8787 주사 지엔", "v1.5.0: 주사·지엔 command passes")
+  assert.equal(filterDictation("3745 피지", "smart"), "3745 피지", "v1.5.0: 피지 passes")
+  assert.equal(filterDictation("3745 사이더", "smart"), "3745 사이더", "v1.5.0: 사이더 passes")
+  assert.equal(filterDictation("1234 비육", "smart"), "1234 비육", "v1.5.0: 비육 passes")
+  assert.equal(filterDictation("5678 분만 암", "smart"), "5678 분만 암", "v1.5.0: 분만 passes")
+  assert.equal(filterDictation("일정 내일 오후 3시 치과", "smart"), "📅 [일정] 내일 오후 3시 치과", "v1.5.0: 일정 → 📅 [일정] note")
+  assert.equal(filterDictation("12월 30일 7시 약속 일정", "smart"), "📅 [일정] 12월 30일 7시 약속", "v1.5.0: trailing 일정 is recognized too")
+  assert.equal(filterDictation("기록 일정 내일 3시 약속", "trigger"), "📅 [일정] 내일 3시 약속", "trigger + 기록 + 일정")
+  assert.equal(filterDictation("15일 후 7시 약속 일정 기록해줘", "smart"), "📅 [일정] 15일 후 7시 약속", "record command + trailing 일정")
+  assert.equal(filterDictation("일정", "smart"), null, "일정 alone with no body is ignored")
+  assert.equal(filterDictation("12월 30일 7시 약속", "smart"), null, "a date without 일정 is filtered")
+  assert.equal(filterDictation("일정 내일 오후 3시 치과", "all"), "📅 [일정] 내일 오후 3시 치과", "all formats 일정 too")
+  // v1.5.0 농장 [이름] 명령 (parseFarmCommand).
+  assert.deepEqual(parseFarmCommand("농장 김창호"), {type: "set", farm: "김창호"}, "농장 [이름] → set")
+  assert.deepEqual(parseFarmCommand("농장김창호"), {type: "set", farm: "김창호"}, "glued 농장김창호 → set")
+  assert.deepEqual(parseFarmCommand("김창호 농장"), {type: "set", farm: "김창호"}, "trailing 농장 → set")
+  assert.deepEqual(parseFarmCommand("기록 농장 김창호"), {type: "set", farm: "김창호"}, "기록 + 농장 [이름] → set")
+  assert.deepEqual(parseFarmCommand("농장 김창호 기록해줘"), {type: "set", farm: "김창호"}, "농장 [이름] + 기록해줘 → set")
+  assert.deepEqual(parseFarmCommand("농장 해제"), {type: "reset"}, "농장 해제 → reset")
+  assert.deepEqual(parseFarmCommand("전체 농장"), {type: "reset"}, "전체 농장 → reset")
+  assert.equal(parseFarmCommand("농장 4496"), null, "농장 + digits is not a farm command")
+  assert.equal(parseFarmCommand("농장명 4496"), null, "농장명 … is not a farm command")
+  assert.deepEqual(parseFarmCommand("농장 바꿔"), {type: "reset"}, "농장 바꿔 (no name) → reset")
+  assert.equal(parseFarmCommand("3745 감정 임신"), null, "a normal note is not a farm command")
   // v1.4.0 record commands anywhere (앞·뒤·중간) — kept in trigger & smart & all.
   assert.equal(filterDictation("3745 임신 기록해줘", "smart"), "3745 임신", "trailing 기록해줘 stripped (smart)")
   assert.equal(filterDictation("3745 임신 기록해줘", "trigger"), "3745 임신", "trailing 기록해줘 stripped (trigger)")
@@ -1047,7 +1112,9 @@ async function main() {
   assert.equal(filterDictation("우회전 후 직진입니다", "smart"), null, "turning guidance blocked")
   assert.equal(filterDictation("하이패스 톨게이트 진입입니다", "smart"), null, "toll guidance blocked")
   assert.equal(filterDictation("기록 8787 난산", "smart"), "8787 난산", "explicit wake word records even in smart")
-  assert.equal(filterDictation("8787 난산", "smart"), "8787 난산", "number + 난산 passes smart")
+  assert.equal(filterDictation("8787 난산", "smart"), null, "v1.4.2: number + 난산 without a command is filtered")
+  assert.equal(filterDictation("400m 앞 3745 감정", "smart"), null, "navigation chatter is blocked even with 감정")
+  assert.equal(filterDictation("일정 내일 3시 과속방지턱 앞", "smart"), null, "navigation chatter blocks 일정 too")
   assert.equal(
     filterDictation("8787 특이사항에 난산 기록해", "smart"),
     "8787 특이사항에 난산",
@@ -1820,7 +1887,7 @@ async function main() {
   stopTimersForTest()
 
   // 17) v1.4.0 — 안경 머리글 음성 피드백(듣는 중 · 필터됨) · 📝 받아쓰기 구분 ·
-  //     smart 기본 필터(목적·업무 명령만 + 내비 차단 + 기록 명령어).
+  //     smart 기본 필터(v1.4.2 — 기록·감정·수정만 + 내비 차단 + 기록 명령어).
   const f4 = fakeSession<Channels>()
   f4.connect(true, "Even Realities G2")
   await startMiniapp(f4.session)
@@ -1892,14 +1959,29 @@ async function main() {
     await f4.settled(20)
   }
 
-  // 17d) 실제 업무 발화 — 난산·기록해·기록 호출어 모두 정상 저장.
+  // 17d) v1.4.2 — 기록·감정·수정만 통과: "8787 난산" · "3745 1624" 같은 말은 필터됨,
+  //      "8787 감정 임신" · "3745 수정 1624" · 기록 명령어가 든 말은 저장.
   await hear(f4, "8787 난산")
   s4 = await stateOf(f4)
-  assert.equal(s4.notes.length, 1, '"8787 난산" passes the smart filter')
-  assert.equal(s4.notes[0]?.text, "8787 난산")
+  assert.equal(s4.notes.length, 0, 'v1.4.2: "8787 난산" has no 기록/감정/수정 command → filtered')
+  assert.equal(board(f4).lines[0], "🎙 필터됨: 8787 난산", "filtered line flashes in the glasses header")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+
+  await hear(f4, "3745 1624")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 0, "v1.4.2: two numbers alone are filtered")
+  assert.equal(board(f4).lines[0], "🎙 필터됨: 3745 1624")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+
+  await hear(f4, "8787 감정 임신")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 1, 'v1.4.2: "8787 감정 임신" passes the smart filter')
+  assert.equal(s4.notes[0]?.text, "8787 감정 임신")
   let f4lines = board(f4).lines
   assert.equal(f4lines[0], "📝 1 · 🎙자동", "normal notes-only header (📝 count) after saving")
-  assert.equal(f4lines[1], "📝 8787 난산", "the dictated line is a 📝 row")
+  assert.equal(f4lines[1], "📝 8787 감정 임신", "the dictated line is a 📝 row")
 
   await hear(f4, "8787 특이사항에 난산 기록해")
   s4 = await stateOf(f4)
@@ -1907,10 +1989,15 @@ async function main() {
   assert.equal(s4.notes[1]?.text, "8787 특이사항에 난산", "trailing 기록해 is stripped from the stored line")
   assert.equal(board(f4).lines[2], "📝 8787 특이사항에 난산")
 
+  await hear(f4, "3745 수정 1624")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 3, "v1.4.2: 수정 command passes smart")
+  assert.equal(s4.notes[2]?.text, "3745 수정 1624")
+
   await hear(f4, "기록 8787 난산")
   s4 = await stateOf(f4)
-  assert.equal(s4.notes.length, 3, "explicit 기록 wake word passes smart")
-  assert.equal(s4.notes[2]?.text, "8787 난산", "leading 기록 is stripped")
+  assert.equal(s4.notes.length, 4, "explicit 기록 wake word passes smart")
+  assert.equal(s4.notes[3]?.text, "8787 난산", "leading 기록 is stripped")
 
   // 17e) 체크리스트(긴 항목이 줄바꿈됨) + 받아쓰기 동시 표시에서도 새 메모가 바로 보인다.
   const longRow = "가나다라마바사아자차카타파하가나다라마바사아자차카타파하"
@@ -1919,8 +2006,8 @@ async function main() {
   assert.equal(s4.items.length, 4)
   await hear(f4, "0231 낭종 기록해줘")
   s4 = await stateOf(f4)
-  assert.equal(s4.notes.length, 4)
-  assert.equal(s4.notes[3]?.text, "0231 낭종", "trailing 기록해줘 stripped; number + 낭종 kept")
+  assert.equal(s4.notes.length, 5)
+  assert.equal(s4.notes[4]?.text, "0231 낭종", "trailing 기록해줘 stripped; number + 낭종 kept")
   assert.equal(s4.items[2]?.done, true, "the dictated number auto-checks the checklist item")
   assert.equal(s4.scroll?.overflow, true, "wrapped checklist + notes exceed one screen")
   assert.equal(s4.scroll?.row, s4.scroll?.rows ? (s4.scroll?.rows || 0) - (s4.scroll?.viewport || 0) : -1, "scroll snapped to the bottom window")
@@ -1929,7 +2016,7 @@ async function main() {
   assert.ok(vis4.some((l) => l.startsWith("📝 ")), "notes are clearly marked with 📝")
   f4lines = board(f4).lines
   assert.equal(f4lines[f4lines.length - 1], "📝 0231 낭종")
-  assert.match(f4lines[0] as string, /여성일 · ✓ 1\/4 · 📝 4/)
+  assert.match(f4lines[0] as string, /여성일 · ✓ 1\/4 · 📝 5/)
 
   // 17f) 체크리스트가 떠 있을 때 듣는 중(interim)은 머리글만 바꾸고, 만료되면 돌아온다.
   await hear(f4, "0231", false)
@@ -1938,33 +2025,33 @@ async function main() {
   assert.equal(f4lines[1]?.startsWith("□ 가나다"), true, "body rows stay on screen during interim")
   await expireVoiceFlashForTest()
   await f4.settled(20)
-  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 4/, "normal header returns after the interim flash expires")
+  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 5/, "normal header returns after the interim flash expires")
 
   // 17g) 필터된 말은 안경 머리글에 3초 뜨고 본문은 그대로.
   await hear(f4, "오늘 날씨 좋네")
   s4 = await stateOf(f4)
-  assert.equal(s4.notes.length, 4, "daily talk is not stored")
+  assert.equal(s4.notes.length, 5, "daily talk is not stored")
   f4lines = board(f4).lines
   assert.equal(f4lines[0], "🎙 필터됨: 오늘 날씨 좋네", "filtered speech flashes in the glasses header")
   assert.equal(f4lines.length, 7, "body rows unchanged (header + 6-row window)")
   await expireVoiceFlashForTest()
   await f4.settled(20)
-  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 4/)
+  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 5/)
 
   // 17h) 🎙 전부 받아쓰기(all)로 바꾸면 같은 말도 저장된다.
   s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "all"}})) as AppState
   await hear(f4, "오늘 날씨 좋네")
   s4 = await stateOf(f4)
-  assert.equal(s4.notes.length, 5, "all stores the same utterance")
-  assert.equal(s4.notes[4]?.text, "오늘 날씨 좋네")
+  assert.equal(s4.notes.length, 6, "all stores the same utterance")
+  assert.equal(s4.notes[5]?.text, "오늘 날씨 좋네")
   assert.equal(board(f4).lines[board(f4).lines.length - 1], "📝 오늘 날씨 좋네")
 
   // 17i) 호출어(trigger) 필터에서도 끝에 붙은 기록 명령어는 저장된다.
   s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "trigger"}})) as AppState
   await hear(f4, "9104 임신 기록해줘")
   s4 = await stateOf(f4)
-  assert.equal(s4.notes.length, 6, "trigger accepts a trailing 기록해줘")
-  assert.equal(s4.notes[5]?.text, "9104 임신")
+  assert.equal(s4.notes.length, 7, "trigger accepts a trailing 기록해줘")
+  assert.equal(s4.notes[6]?.text, "9104 임신")
 
   // 17j) "다 지워" → 대기 보드 → 새 받아쓰기·명령 즉시 다시 표시 (v1.4.0 버그 수정 확인).
   s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "smart"}})) as AppState
@@ -1984,10 +2071,10 @@ async function main() {
 
   // New dictation after the clear → a fresh render goes out, without ifDisplayToken.
   const rendersBeforeNew = renderCalls(f4).length
-  await hear(f4, "8721 난산")
+  await hear(f4, "8721 감정 임신")
   s4 = await stateOf(f4)
   assert.equal(s4.notes.length, 1, "new dictation after clearBoard is stored")
-  assert.equal(s4.notes[0]?.text, "8721 난산")
+  assert.equal(s4.notes[0]?.text, "8721 감정 임신")
   assert.ok(renderCalls(f4).length > rendersBeforeNew, "a new render() call is made after clearBoard + new dictation")
   const newArgs = renderCalls(f4)[renderCalls(f4).length - 1]
   assert.equal(
@@ -1997,8 +2084,8 @@ async function main() {
   )
   cl4 = board(f4).lines
   assert.equal(cl4[0], "📝 1 · 🎙자동", "board header is back with the new note count")
-  assert.equal(cl4[1], "📝 8721 난산", "new note is shown on the glasses right away")
-  assert.equal((s4.scroll?.visible || [])[0], "📝 8721 난산", "phone preview shows the new note too")
+  assert.equal(cl4[1], "📝 8721 감정 임신", "new note is shown on the glasses right away")
+  assert.equal((s4.scroll?.visible || [])[0], "📝 8721 감정 임신", "phone preview shows the new note too")
 
   // Only an explicit "화면 숨겨" clears the display completely; "화면 켜" brings the idle board back.
   await hear(f4, "화면 숨겨")
@@ -2008,7 +2095,7 @@ async function main() {
   assert.equal(s4.visible, true, "screen visible again after 화면 켜")
   cl4 = board(f4).lines
   assert.equal(cl4[0], "📝 1 · 🎙자동", "the stored note is back on the glasses after 화면 켜")
-  assert.equal(cl4[1], "📝 8721 난산")
+  assert.equal(cl4[1], "📝 8721 감정 임신")
 
   // 17k) v1.4.0 — v1.3.0 저장값(기본 trigger)은 한 번만 smart로 옮기고, 이후 사용자가 고른 trigger는 유지.
   const oldStored = {...s4, settings: {...s4.settings, dictateFilter: "trigger"}}
@@ -2025,6 +2112,119 @@ async function main() {
   s5 = (await f5.request("getState", {})) as AppState
   assert.equal(s5.settings.dictateFilter, "trigger", "after the one-time migration an explicit trigger choice is kept")
 
+  // 18) v1.5.0 — smart 명령어 확장: 처치 계열(처치·피지·주사·사이더·지엔) · 비육 · 분만 · 일정 ·
+  //     농장 [이름](활성 농장 — 메모 구분선·머리글 🏠·조회 우선 매칭) · 농장 해제/전체 농장.
+  const f6 = fakeSession<Channels>()
+  f6.connect(true, "Even Realities G2")
+  await startMiniapp(f6.session)
+  await f6.settled(20)
+  setCapabilities(f6, G2_CAPS)
+  await f6.settled(20)
+  await f6.request("clearAll", {})
+  await f6.request("clearNotes", {})
+  let s6 = (await f6.request("loadCowDb", {text: JSON.stringify(dbDoc)})) as AppState
+  assert.equal(s6.cowDb?.count, 6, "v1.5.0: cow DB loaded")
+  s6 = (await f6.request("setSettings", {
+    settings: {...s6.settings, autoScroll: false, dictateFilter: "smart", dictateEnabled: true, voiceControl: true, screenRows: "auto"},
+  })) as AppState
+  assert.equal(s6.activeFarm ?? null, null, "v1.5.0: no active farm at first")
+
+  // 18a) 처치 계열 · 비육 · 분만 · 일정 명령이 저장된다.
+  await hear(f6, "3745 처치 피지")
+  await hear(f6, "8787 주사 지엔")
+  await hear(f6, "1234 비육")
+  await hear(f6, "5678 분만 암")
+  await hear(f6, "일정 내일 오후 3시 치과")
+  await hear(f6, "12월 30일 7시 약속 일정")
+  s6 = await stateOf(f6)
+  assert.deepEqual(
+    s6.notes.map((n) => n.text),
+    ["3745 처치 피지", "8787 주사 지엔", "1234 비육", "5678 분만 암", "📅 [일정] 내일 오후 3시 치과", "📅 [일정] 12월 30일 7시 약속"],
+    "v1.5.0: 처치·비육·분만·일정 command notes are saved",
+  )
+  // 명령어가 없는 업무 키워드·숫자만 있는 말은 여전히 걸러진다.
+  await hear(f6, "8787 난산")
+  await hear(f6, "3745 1624")
+  s6 = await stateOf(f6)
+  assert.equal(s6.notes.length, 6, "v1.5.0: without a command word the smart filter drops it")
+  await expireVoiceFlashForTest()
+  await f6.settled(20)
+  assert.equal(board(f6).lines[0], "📝 6 · 🎙자동", "notes-only header after the filtered line")
+
+  // 18b) "농장 나래" → 활성 농장 설정 + 메모 구분선 + 머리글 🏠 표시.
+  await hear(f6, "농장 나래")
+  s6 = await stateOf(f6)
+  assert.equal(s6.activeFarm, "나래", "v1.5.0: 농장 [이름] sets the active farm")
+  assert.equal(s6.notes[s6.notes.length - 1]?.text, "=== 나래 ===", "v1.5.0: a === 농장 === separator note is added")
+  assert.match(s6.lastVoice || "", /나래/, "lastVoice reports the active farm")
+  let f6lines = board(f6).lines
+  assert.match(f6lines[0] as string, /🏠나래/, "v1.5.0: glasses header shows the active farm")
+  assert.equal(f6lines[f6lines.length - 1], "📝 === 나래 ===", "separator note is a 📝 row")
+
+  // 18c) 농장을 안 붙인 조회는 활성 농장을 우선 매칭한다 — 3157 은 두 농장에 있지만 나래목장만.
+  await hear(f6, "3157 조회")
+  s6 = await stateOf(f6)
+  assert.equal(s6.history?.total, 1, "v1.5.0: lookup prefers the active farm")
+  assert.equal(s6.history?.matches[0]?.f, "나래목장")
+  assert.equal(s6.history?.farm, "나래")
+  assert.deepEqual(
+    frameText(f6).lines.slice(0, 2),
+    ["🐂 3157 · 나래 · 이력", "🐂 3157 · 나래목장 (2202-3157-2)"],
+    "v1.5.0: active-farm lookup shows only that farm's cow",
+  )
+
+  // "3157번" 도 활성 농장 우선.
+  await hear(f6, "3157번")
+  s6 = await stateOf(f6)
+  assert.equal(s6.history?.total, 1, "v1.5.0: '3157번' lookup also prefers the active farm")
+  assert.equal(s6.history?.matches[0]?.f, "나래목장")
+
+  // 18d) 활성 농장에 없는 번호는 전체 농장으로 폴백한다 — 4496 은 다솜목장에만.
+  await hear(f6, "4496 조회")
+  s6 = await stateOf(f6)
+  assert.equal(s6.history?.total, 1, "v1.5.0: falls back to all farms when the active farm has no match")
+  assert.equal(s6.history?.matches[0]?.f, "다솜목장")
+  assert.equal(s6.history?.farm ?? null, null, "active-farm fallback has no farm filter in the header")
+
+  // 18e) 폰 UI 조회(lookupCow)도 활성 농장을 우선 매칭한다.
+  s6 = (await f6.request("lookupCow", {query: "3157"})) as AppState
+  assert.equal(s6.history?.total, 1, "v1.5.0: phone lookupCow prefers the active farm")
+  assert.equal(s6.history?.matches[0]?.f, "나래목장")
+  s6 = (await f6.request("closeHistory", {})) as AppState
+
+  // 18f) "농장 해제" / "전체 농장" → 활성 농장 초기화 + 구분선.
+  await hear(f6, "농장 해제")
+  s6 = await stateOf(f6)
+  assert.equal(s6.activeFarm ?? null, null, "v1.5.0: 농장 해제 clears the active farm")
+  assert.equal(s6.notes[s6.notes.length - 1]?.text, "=== 전체 농장 ===", "reset adds a === 전체 농장 === separator")
+
+  await hear(f6, "3157 조회")
+  s6 = await stateOf(f6)
+  assert.equal(s6.history?.total, 2, "after 해제 a lookup matches every farm again")
+  await hear(f6, "닫아")
+  await f6.settled(20)
+
+  // "전체 농장" 도 같은 초기화 명령.
+  await hear(f6, "농장 나래")
+  s6 = await stateOf(f6)
+  assert.equal(s6.activeFarm, "나래")
+  await hear(f6, "전체 농장")
+  s6 = await stateOf(f6)
+  assert.equal(s6.activeFarm ?? null, null, "v1.5.0: 전체 농장 resets the active farm")
+  assert.equal((board(f6).lines[0] as string).indexOf("🏠"), -1, "v1.5.0: header 🏠 tag disappears after reset")
+
+  // 18g) 활성 농장은 저장되고, "다 지워"(새로 시작)는 상태를 비운다.
+  await hear(f6, "농장 나래")
+  s6 = await stateOf(f6)
+  assert.equal(s6.activeFarm, "나래")
+  const saved6 = JSON.parse(f6.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(saved6.activeFarm, "나래", "v1.5.0: activeFarm is persisted in storage")
+  await hear(f6, "다 지워")
+  s6 = await stateOf(f6)
+  assert.equal(s6.activeFarm ?? null, null, "v1.5.0: 다 지워 resets the active farm")
+  await expireVoiceFlashForTest()
+  await f6.settled(20)
+
   stopTimersForTest()
 
   console.log(
@@ -2032,7 +2232,7 @@ async function main() {
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 voice header flash 🎙/필터됨 + 📝 rows + smart default 목적·업무 명령만 + 기록 명령어 앞·뒤·중간 + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 voice header flash 🎙/필터됨 + 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 
