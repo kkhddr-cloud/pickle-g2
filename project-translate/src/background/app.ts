@@ -36,15 +36,27 @@ import type {
   Channels,
   DisplayDiagnostics,
   ReceiveSource,
+  ScrollState,
   Settings,
   SourceLang,
   TargetLang,
   TranslationLine,
 } from "../shared/channels"
+import {
+  LINE_MAX_UNITS,
+  SCROLL_INTERVAL_MS,
+  normalizeScrollSpeed,
+  scrollInfoFor,
+  scrollMaxRow,
+  wrapText,
+  type ScrollInfo,
+} from "../shared/scroll"
 
 const STORAGE_KEY = "pickleTranslate.state.v1"
 const MAX_HISTORY = 100
-/** How many finalized lines the glasses board keeps room for. */
+/** v1.2.0 — rows visible on the glasses at once (G2 text fits about 4–5 rows). */
+const GLASS_VIEW_ROWS = 4
+/** Recent finalized sentences kept on the glasses (previous context + current). */
 const GLASS_BLOCKS = 4
 
 /** Interim transcription debounce before a direct translation call (ms). */
@@ -64,6 +76,9 @@ const DEFAULT_SETTINGS: Settings = {
   showOriginal: true,
   paused: false,
   keepEnglishRaw: false,
+  // v1.2.0: 4줄을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
+  autoScroll: true,
+  scrollSpeed: "normal",
 }
 
 /** Settings code → canonical BCP-47 tag the SDK validates and the cloud streams on. */
@@ -101,6 +116,7 @@ function freshState(): AppState {
     liveOriginal: "",
     subscription: "",
     lastSource: "",
+    scroll: null,
     updatedAt: Date.now(),
   }
 }
@@ -115,6 +131,15 @@ let canvasH = 288
 
 let retryCount = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+// v1.2.0 — auto-scroll state: top row of the current window + end-of-content hold.
+let scrollRow = 0
+let scrollHold = false
+let scrollTimer: ReturnType<typeof setTimeout> | null = null
+/** The host's main-view display token of our last accepted frame (used by scroll ticks). */
+let displayToken: string | undefined
+/** Timer ticks stop while another app owns the display; a normal render takes it back. */
+let scrollPausedByBlock = false
 
 /** Single text element that carries the translation board. */
 const TEXT_ID = "tr"
@@ -139,7 +164,17 @@ function shortLabel(text: string): string {
 function cloneState(): AppState {
   const snap = JSON.parse(JSON.stringify(state)) as AppState
   snap.subscription = describeSubscription()
+  snap.scroll = scrollSnapshot()
   return snap
+}
+
+/** v1.2.0 — what the glasses show now (for the phone preview). */
+function scrollSnapshot(): ScrollState | null {
+  const view = composeGlassView()
+  return {
+    ...view.info,
+    visible: view.rows.slice(view.info.row, view.info.row + view.info.viewport),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,9 +187,10 @@ function updateLayout(s: TypedMiniappSession<Channels>): void {
   canvasH = Number(d?.height) || Number(d?.resolution?.height) || 288
 }
 
-/** Glasses typography from the canvas size: rows that fit and em per row. */
+/** Glasses typography from the canvas size: rows that fit and the row width budget. */
 interface TextMetrics {
-  emPerRow: number
+  /** v1.2.0 — 한 줄 가로 폭 예산(유닛: 한글 2 · ASCII 1) — G2 가로 폭을 넓게 채움. */
+  maxUnits: number
   maxRows: number
   fontPx: number
 }
@@ -163,8 +199,8 @@ function textMetrics(): TextMetrics {
   const fontPx = Math.max(12, Math.round(canvasH * 0.105)) // 30 on 288
   const rowPx = Math.round(fontPx * 1.22) // 37 on 288
   const maxRows = Math.max(2, Math.floor((canvasH - 12) / rowPx)) // 7 on 288
-  const emPerRow = Math.max(8, Math.floor((canvasW - 16) / fontPx)) // 18 on 576
-  return {emPerRow, maxRows, fontPx}
+  // v1.2.0: 54 units per row (Korean 27자 · ASCII 54자 · 혼합 35~45자) — 공용 scroll.ts 와 동일.
+  return {maxUnits: LINE_MAX_UNITS, maxRows, fontPx}
 }
 
 // ---------------------------------------------------------------------------
@@ -239,101 +275,182 @@ function recordDisplayResult(result: RenderResult | null, cleared: boolean, erro
 // Glasses text composition
 // ---------------------------------------------------------------------------
 
-/** Korean glyph = 1em, ASCII ≈ 0.55em. */
-function charEm(ch: string): number {
-  return ch.charCodeAt(0) < 0x80 ? 0.55 : 1
-}
-
-function emWidth(text: string): number {
-  let em = 0
-  for (const ch of text) em += charEm(ch)
-  return em
-}
-
-/** Word-wrap text into rows that each fit `emPerRow`. */
-function wrapRows(text: string, emPerRow: number): string[] {
-  const out: string[] = []
-  for (const para of text.replace(/\r/g, "").split("\n")) {
-    const words = para.split(/\s+/).filter(Boolean)
-    if (words.length === 0) {
-      out.push("")
-      continue
-    }
-    let row = ""
-    let rowEm = 0
-    for (const word of words) {
-      const wEm = emWidth(word)
-      const spaceEm = row ? 0.55 : 0
-      if (row && rowEm + spaceEm + wEm > emPerRow) {
-        out.push(row)
-        row = word
-        rowEm = wEm
-      } else {
-        row = row ? `${row} ${word}` : word
-        rowEm += spaceEm + wEm
-      }
-      // One word longer than a row (URL, long compound): split it by character.
-      while (rowEm > emPerRow && row.length > 1) {
-        let taken = ""
-        let tEm = 0
-        for (const ch of row) {
-          if (tEm + charEm(ch) > emPerRow) break
-          taken += ch
-          tEm += charEm(ch)
-        }
-        if (!taken) break
-        out.push(taken)
-        row = row.slice(taken.length)
-        rowEm = emWidth(row)
-      }
-    }
-    if (row) out.push(row)
-  }
-  return out
-}
-
 /**
  * Rows for one entry: `원문\n→ 번역` when the original is shown, else just
  * the translation. When the provider sent no original, only the translation
- * is drawn.
+ * is drawn. (v1.2.0: rows come from the shared wrapText — no character is clipped.)
  */
-function entryRows(original: string, translated: string, showOriginal: boolean, emPerRow: number): string[] {
+function entryRows(original: string, translated: string, showOriginal: boolean, maxUnits: number): string[] {
   const orig = original.trim()
   const tr = translated.trim()
   const rows: string[] = []
   const withOriginal = showOriginal && orig !== ""
-  if (withOriginal) rows.push(...wrapRows(orig, emPerRow))
-  if (tr) rows.push(...wrapRows(withOriginal ? `→ ${tr}` : tr, emPerRow))
+  if (withOriginal) rows.push(...wrapText(orig, maxUnits))
+  if (tr) rows.push(...wrapText(withOriginal ? `→ ${tr}` : tr, maxUnits))
   return rows
-}
-
-/** Chronological rows for the board: recent final lines, then the live line. */
-function boardRows(emPerRow: number, maxRows: number): string[] {
-  const showOriginal = state.settings.showOriginal
-  const all: string[] = []
-  for (const h of state.history.slice(-GLASS_BLOCKS)) {
-    all.push(...entryRows(h.original, h.translated, showOriginal, emPerRow))
-  }
-  if (state.liveLine || state.liveOriginal) {
-    all.push(...entryRows(state.liveOriginal, state.liveLine || state.liveOriginal, showOriginal, emPerRow))
-  }
-  return all.slice(-maxRows)
 }
 
 const PAUSE_ROW = "⏸ 일시정지 · 길게 눌러 재개"
 
-/** The whole glasses text; always non-empty (idle and paused get a status row). */
-function composeGlassesText(): string {
+// ---------------------------------------------------------------------------
+// v1.2.0 — glasses view: wrapped rows + sliding window (auto-scroll)
+// ---------------------------------------------------------------------------
+
+interface GlassView {
+  /** All wrapped content rows in order (previous block, then current block). */
+  rows: string[]
+  /** Row index where the newest block (current sentence / live line) begins. */
+  currentStart: number
+  info: ScrollInfo
+  /** Content rows per window (4 when static, 3 when the indicator row shares the screen). */
+  viewport: number
+  overflow: boolean
+  /** Lines drawn on the glasses: rows, or `[w/n]` + the current content window. */
+  shown: string[]
+  /** Content rows in the current window (indicator row excluded). */
+  visible: string[]
+}
+
+function finalizeView(rows: string[], currentStart: number, viewportMax: number): GlassView {
+  const staticInfo = scrollInfoFor(rows.length, viewportMax, 0)
+  if (!staticInfo.overflow) {
+    return {
+      rows,
+      currentStart,
+      info: staticInfo,
+      viewport: viewportMax,
+      overflow: false,
+      shown: rows.slice(),
+      visible: rows.slice(),
+    }
+  }
+  // Taller than one screen: one of the 4 rows carries the `[w/n]` indicator and
+  // the 3 content rows scroll one row at a time, looping at the end.
+  const body = Math.max(1, viewportMax - 1)
+  const info = scrollInfoFor(rows.length, body, scrollRow)
+  const visible = rows.slice(info.row, info.row + body)
+  return {
+    rows,
+    currentStart,
+    info,
+    viewport: body,
+    overflow: true,
+    shown: [`[${info.window}/${info.windows}]`, ...visible],
+    visible,
+  }
+}
+
+/**
+ * The current glasses view: the previous finalized sentence (context) + the
+ * sentence being spoken right now (live) or the latest final one, every long
+ * sentence wrapped at maxUnits. A sentence taller than the screen auto-scrolls.
+ */
+function composeGlassView(): GlassView {
   const m = textMetrics()
-  const rows = boardRows(m.emPerRow, m.maxRows)
-  if (state.settings.paused) {
-    return [...rows, PAUSE_ROW].slice(-m.maxRows).join("\n")
+  const maxUnits = m.maxUnits
+  const viewportMax = Math.max(2, Math.min(GLASS_VIEW_ROWS, m.maxRows))
+  const showOriginal = state.settings.showOriginal
+  const hasLive = state.liveLine !== "" || state.liveOriginal !== ""
+  const hist = state.history
+  const blocks: string[][] = []
+  if (hasLive) {
+    for (const h of hist.slice(-(GLASS_BLOCKS - 1))) blocks.push(entryRows(h.original, h.translated, showOriginal, maxUnits))
+    blocks.push(entryRows(state.liveOriginal, state.liveLine || state.liveOriginal, showOriginal, maxUnits))
+  } else {
+    for (const h of hist.slice(-GLASS_BLOCKS)) blocks.push(entryRows(h.original, h.translated, showOriginal, maxUnits))
   }
-  if (rows.length === 0) {
+
+  if (blocks.length === 0) {
     const st = state.settings
-    return `🎧 듣는 중… ${LANG_LABEL[st.sourceLang]} → ${LANG_LABEL[st.targetLang]}`
+    const row = st.paused ? PAUSE_ROW : `🎧 듣는 중… ${LANG_LABEL[st.sourceLang]} → ${LANG_LABEL[st.targetLang]}`
+    return finalizeView([row], 0, viewportMax)
   }
-  return rows.join("\n")
+
+  let currentStart = 0
+  for (let i = 0; i < blocks.length - 1; i++) currentStart += (blocks[i] as string[]).length
+  const rows: string[] = []
+  for (const b of blocks) for (const r of b) rows.push(r)
+  // While paused the last translation stays readable; the pause row scrolls with it.
+  if (state.settings.paused) rows.push(PAUSE_ROW)
+  return finalizeView(rows, currentStart, viewportMax)
+}
+
+/** Reset the scroll window to the top. */
+function resetScroll(): void {
+  scrollRow = 0
+  scrollHold = false
+}
+
+/** Point the window at the start of the newest sentence (new final / new utterance). */
+function snapScrollToCurrent(): void {
+  const view = composeGlassView()
+  if (!view.overflow) {
+    scrollRow = 0
+    scrollHold = false
+    return
+  }
+  const maxRow = scrollMaxRow(view.rows.length, view.viewport)
+  scrollRow = Math.min(Math.max(0, view.currentStart), maxRow)
+  scrollHold = false
+}
+
+function cancelScrollTimer(): void {
+  if (scrollTimer) {
+    clearTimeout(scrollTimer)
+    scrollTimer = null
+  }
+}
+
+/** (Re)arm the auto-scroll timer: only while autoScroll is on and the content overflows. */
+function armScrollTimer(): void {
+  cancelScrollTimer()
+  if (!session) return
+  if (scrollPausedByBlock) return
+  if (!state.settings.autoScroll) return
+  const view = composeGlassView()
+  if (!view.overflow) return
+  const delay = SCROLL_INTERVAL_MS[state.settings.scrollSpeed] || SCROLL_INTERVAL_MS.normal
+  scrollTimer = setTimeout(() => {
+    scrollTimer = null
+    void onScrollTick()
+  }, delay)
+}
+
+/**
+ * One auto-scroll step: advance the window by one row; on the last window hold
+ * for one more interval, then loop back to the top.
+ */
+async function onScrollTick(): Promise<void> {
+  const view = composeGlassView()
+  if (!view.overflow || !state.settings.autoScroll || scrollPausedByBlock) {
+    scrollHold = false
+    return
+  }
+  const maxRow = scrollMaxRow(view.rows.length, view.viewport)
+  if (scrollRow >= maxRow) {
+    if (!scrollHold) {
+      scrollHold = true
+      armScrollTimer()
+      return
+    }
+    scrollRow = 0
+    scrollHold = false
+  } else {
+    scrollRow += 1
+    scrollHold = false
+  }
+  await renderGlasses(true, {scrollTick: true})
+}
+
+/** Manual scroll step (phone buttons) — wraps around at the end. */
+function stepScroll(delta: number): boolean {
+  const view = composeGlassView()
+  if (!view.overflow) return false
+  const maxRow = scrollMaxRow(view.rows.length, view.viewport)
+  const next = scrollRow + delta
+  scrollRow = next > maxRow ? 0 : next < 0 ? maxRow : next
+  scrollHold = false
+  return true
 }
 
 function scheduleRetry(): void {
@@ -353,37 +470,67 @@ function cancelScheduledRetry(): void {
   }
 }
 
-async function renderGlasses(notifyUi = true): Promise<void> {
+/**
+ * Draw the glasses view as ONE text element (id "tr"): the current scroll
+ * window of wrapped rows (at most 4 rows). Rows taller than a screen slide by
+ * one row per auto-scroll tick; while scrolling the first row is `[window/windows]`.
+ */
+async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {}): Promise<void> {
   const s = session
   if (!s) return
 
   updateLayout(s)
+  const scrollTick = opts.scrollTick === true
+  // A normal (non-timer) render takes the display back if another app had it.
+  if (!scrollTick) scrollPausedByBlock = false
 
-  const text = composeGlassesText()
+  const view = composeGlassView()
+  scrollRow = view.info.row
+  const shown = view.shown.length > 0 ? view.shown : [""]
   const board: RenderElement = {
     type: "text",
     id: TEXT_ID,
-    box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
-    text,
-    style: {textWindow: "end", breakMode: "word", overflow: "ellipsis"},
+    box: {x: 4, y: 6, w: canvasW - 8, h: canvasH - 12},
+    text: shown.join("\n"),
+    style: {textWindow: "start", breakMode: "word", overflow: "ellipsis", maxLines: shown.length},
   }
 
+  // Timer ticks update only while our frame is still the current one; on hosts
+  // that return a display token a stale tick is blocked instead of taking the
+  // display back from another app.
+  const withToken = scrollTick && !!displayToken
   try {
-    const result = await s.display.render([board])
+    const result = withToken ? await s.display.render([board], {ifDisplayToken: displayToken}) : await s.display.render([board])
     recordDisplayResult(result, false)
     if (result.status === "blocked") {
+      if (withToken) {
+        displayToken = undefined
+        scrollPausedByBlock = true
+        cancelScrollTimer()
+        if (notifyUi) pushState()
+        return
+      }
       // Another miniapp owns the display right now — try again shortly.
       scheduleRetry()
     } else {
       retryCount = 0
       cancelScheduledRetry()
+      displayToken = result.displayToken
     }
   } catch (err) {
     console.warn("[pickle-translate] display.render failed", err)
     recordDisplayResult(null, false, err)
+    if (withToken) {
+      displayToken = undefined
+      scrollPausedByBlock = true
+      cancelScrollTimer()
+      if (notifyUi) pushState()
+      return
+    }
     scheduleRetry()
   }
   if (notifyUi) pushState()
+  armScrollTimer()
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +583,8 @@ function sanitizeSettings(value: unknown): Settings {
     showOriginal: typeof v.showOriginal === "boolean" ? v.showOriginal : DEFAULT_SETTINGS.showOriginal,
     paused: typeof v.paused === "boolean" ? v.paused : DEFAULT_SETTINGS.paused,
     keepEnglishRaw: typeof v.keepEnglishRaw === "boolean" ? v.keepEnglishRaw : DEFAULT_SETTINGS.keepEnglishRaw,
+    autoScroll: typeof v.autoScroll === "boolean" ? v.autoScroll : DEFAULT_SETTINGS.autoScroll,
+    scrollSpeed: normalizeScrollSpeed(v.scrollSpeed),
   }
 }
 
@@ -832,10 +981,13 @@ async function handleTranslation(data: TranslationData): Promise<void> {
   cancelPendingInterim()
 
   if (data.isFinal === false) {
+    const liveWasEmpty = state.liveLine === "" && state.liveOriginal === ""
     state.liveLine = translated
     state.liveOriginal = original
     setReceiveSource("translation")
     state.lastEvent = `듣는 중… ${shortLabel(translated)}`
+    // A new utterance started: show it from its first row.
+    if (liveWasEmpty) snapScrollToCurrent()
     await renderGlasses(true)
     return
   }
@@ -869,6 +1021,7 @@ async function handleTranslation(data: TranslationData): Promise<void> {
       if (utteranceId) dup.utteranceId = utteranceId
       setReceiveSource("translation")
       state.lastEvent = `번역: ${shortLabel(translated)}`
+      snapScrollToCurrent()
       await persist()
       await renderGlasses(true)
       return
@@ -899,6 +1052,8 @@ async function handleTranslation(data: TranslationData): Promise<void> {
   })
   setReceiveSource("translation")
   state.lastEvent = `번역: ${shortLabel(entry.translated)}`
+  // New final sentence → start reading it from its first row.
+  snapScrollToCurrent()
   await persist()
   await renderGlasses(true)
 }
@@ -944,10 +1099,12 @@ async function runInterimTranslation(p: {
   }
   if (p.epoch !== engineEpoch || p.seq !== interimSeq || state.settings.paused) return
   const raw = p.keepRaw || translated === p.text
+  const liveWasEmpty = state.liveLine === "" && state.liveOriginal === ""
   state.liveLine = translated
   state.liveOriginal = raw ? "" : p.text
   setReceiveSource("direct")
   state.lastEvent = `듣는 중… ${shortLabel(translated)}`
+  if (liveWasEmpty) snapScrollToCurrent()
   await renderGlasses(true)
 }
 
@@ -990,6 +1147,7 @@ async function handleDirectText(text: string, isFinal: boolean, opts: DirectOpti
     if (state.liveLine || state.liveOriginal) {
       state.liveLine = ""
       state.liveOriginal = ""
+      snapScrollToCurrent()
       await renderGlasses(true)
     }
     return
@@ -1028,6 +1186,7 @@ async function handleDirectText(text: string, isFinal: boolean, opts: DirectOpti
     : raw
       ? `원문 그대로: ${shortLabel(text)}`
       : `직접 번역: ${shortLabel(entry.translated)}`
+  snapScrollToCurrent()
   await persist()
   await renderGlasses(true)
 }
@@ -1045,6 +1204,7 @@ async function togglePaused(): Promise<AppState> {
   } else {
     state.lastEvent = "다시 듣는 중"
   }
+  snapScrollToCurrent()
   if (session) updateSubscriptions(session)
   return sync(true)
 }
@@ -1052,6 +1212,7 @@ async function togglePaused(): Promise<AppState> {
 async function toggleShowOriginal(): Promise<AppState> {
   state.settings.showOriginal = !state.settings.showOriginal
   state.lastEvent = state.settings.showOriginal ? "원문 함께 보기 ON" : "원문 함께 보기 OFF"
+  snapScrollToCurrent()
   return sync(true)
 }
 
@@ -1064,6 +1225,7 @@ async function clearHistory(): Promise<AppState> {
   recentFinals = []
   cancelPendingInterim()
   engineEpoch += 1
+  resetScroll()
   state.lastEvent = had ? "기록을 비웠습니다" : "비울 기록이 없습니다"
   return sync(true)
 }
@@ -1097,6 +1259,12 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
       next.targetLang !== state.settings.targetLang ||
       next.keepEnglishRaw !== state.settings.keepEnglishRaw ||
       next.paused !== state.settings.paused
+    // Only settings that change the rows on screen move the window back to the newest sentence;
+    // toggling auto-scroll or its speed keeps the current reading position.
+    const rowsChanged =
+      next.showOriginal !== state.settings.showOriginal ||
+      next.keepEnglishRaw !== state.settings.keepEnglishRaw ||
+      next.paused !== state.settings.paused
     state.settings = next
     if (state.settings.paused && !wasPaused) {
       state.liveLine = ""
@@ -1108,6 +1276,8 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
       engineEpoch += 1
       lastGenuineAt = 0
     }
+    // showOriginal / keepEnglishRaw / paused may change the rows on the glasses.
+    if (rowsChanged) snapScrollToCurrent()
     updateSubscriptions(s)
     return sync()
   })
@@ -1134,6 +1304,13 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     updateLayout(s)
     return sync()
   })
+
+  s.ui.handle("scrollStep", async ({delta}) => {
+    await stateReady
+    const d = typeof delta === "number" && Number.isFinite(delta) ? Math.trunc(delta) : 1
+    if (stepScroll(d || 1)) return sync()
+    return cloneState()
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,6 +1320,12 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
 export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<void> {
   session = s
   updateLayout(s)
+  cancelScrollTimer()
+  cancelScheduledRetry()
+  scrollRow = 0
+  scrollHold = false
+  scrollPausedByBlock = false
+  displayToken = undefined
 
   // Register UI handlers before any await, as the SDK advises.
   registerUi(s)
@@ -1183,12 +1366,25 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // one so the subscriptions are registered on this session too.
   stopSubscriptions()
   updateSubscriptions(s)
+  // v1.2.0: open on the newest sentence (its first row) after a restart.
+  snapScrollToCurrent()
   await renderGlasses()
 }
 
 /** Test hook: the current state snapshot (same shape the UI receives). */
 export function getStateForTest(): AppState {
   return cloneState()
+}
+
+/** Test hook (v1.2.0): run one auto-scroll step without waiting for the timer. */
+export async function scrollTickForTest(): Promise<void> {
+  await onScrollTick()
+}
+
+/** Test hook: stop every pending timer (scroll / retry) so the process can exit. */
+export function stopTimersForTest(): void {
+  cancelScrollTimer()
+  cancelScheduledRetry()
 }
 
 /** Test hook: the row label for a wire language tag. */

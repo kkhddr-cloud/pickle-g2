@@ -5,6 +5,9 @@
  */
 
 import type {Rpc} from "@mentra/miniapp/ui"
+import type {ScrollInfo, ScrollSpeed} from "./scroll"
+
+export type {ScrollInfo, ScrollSpeed}
 
 /** What the glasses microphone is hearing: "auto" lets the cloud detect it. */
 export type SourceLang = "auto" | "en" | "ja" | "zh" | "es" | "ko"
@@ -25,6 +28,16 @@ export interface Settings {
    * language like everything else.
    */
   keepEnglishRaw: boolean
+  /** v1.2.0: auto-scroll wrapped translation rows taller than 4 rows (default on). */
+  autoScroll: boolean
+  /** v1.2.0: scroll speed — slow 4s / normal 2.5s / fast 1.5s per row. */
+  scrollSpeed: ScrollSpeed
+}
+
+/** v1.2.0 — what the glasses show right now (for the phone preview). */
+export interface ScrollState extends ScrollInfo {
+  /** Rows visible in the current window (indicator row excluded). */
+  visible: string[]
 }
 
 /** Which engine delivered the most recent line (top-of-screen diagnostics). */
@@ -76,6 +89,8 @@ export interface AppState {
   displayDebug?: string
   /** Structured detail behind displayDebug (capabilities + last render result). */
   displayDiag?: DisplayDiagnostics
+  /** v1.2.0 — current glasses scroll window (computed, not persisted). */
+  scroll?: ScrollState | null
   updatedAt: number
 }
 
@@ -91,6 +106,8 @@ export interface Channels {
   clearHistory: Rpc<Record<string, never>, AppState>
   /** Force a fresh display.render() (used by the status badge). */
   rerender: Rpc<Record<string, never>, AppState>
+  /** v1.2.0 — manually scroll the current glasses view by `delta` rows (+1 next / -1 previous). */
+  scrollStep: Rpc<{delta: number}, AppState>
 }
 
 declare global {

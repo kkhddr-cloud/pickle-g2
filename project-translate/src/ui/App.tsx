@@ -1,5 +1,11 @@
 import {useEffect, useRef, useState} from "react"
-import type {AppState, Settings, SourceLang, TargetLang} from "../shared/channels"
+import type {AppState, ScrollSpeed, Settings, SourceLang, TargetLang} from "../shared/channels"
+
+const SPEED_OPTIONS: Array<{value: ScrollSpeed; label: string}> = [
+  {value: "slow", label: "느리게 4초"},
+  {value: "normal", label: "보통 2.5초"},
+  {value: "fast", label: "빠르게 1.5초"},
+]
 
 const SOURCE_OPTIONS: Array<{value: SourceLang; label: string}> = [
   {value: "auto", label: "자동 감지"},
@@ -121,6 +127,13 @@ export function App() {
     void run(mentra.request("rerender", {}))
   }
 
+  // v1.2.0 — glasses auto-scroll
+  const autoScrollOn = settings.autoScroll !== false
+  const scrollSpeed: ScrollSpeed = settings.scrollSpeed || "normal"
+  const stepScroll = (delta: number): void => {
+    void run(mentra.request("scrollStep", {delta}))
+  }
+
   const onClear = (): void => {
     if (history.length === 0 && !hasLive) {
       showToast("비울 기록이 없어요")
@@ -200,6 +213,62 @@ export function App() {
         <p className="muted small">
           <b>영어는 원문 그대로</b>를 켜면 영어 문장은 번역하지 않고 영어 원문 그대로 보여 줍니다(기본은 영어도 도착어로
           번역).
+        </p>
+      </section>
+
+      {/* ── 1.5) 안경 자동 스크롤 (v1.2.0) ─────────────────── */}
+      <section className="card">
+        <div className="card-head">
+          <h2>🖱 안경 자동 스크롤</h2>
+          <span className="muted small">
+            {s.scroll
+              ? s.scroll.overflow
+                ? `안경 [${s.scroll.window}/${s.scroll.windows}] · ${s.scroll.rows}줄을 3줄씩`
+                : `안경 1/1 · ${s.scroll.rows}줄 (한 화면에 다 보임)`
+              : "안경에 표시할 내용 없음"}
+          </span>
+        </div>
+        <div className="big-actions">
+          <button
+            type="button"
+            className={`btn big ${autoScrollOn ? "toggle-on" : "ghost"}`}
+            aria-pressed={autoScrollOn}
+            onClick={() => updateSettings({autoScroll: !autoScrollOn})}
+          >
+            {autoScrollOn ? "🖱 자동 스크롤 ON" : "⏸ 자동 스크롤 OFF"}
+          </button>
+        </div>
+        <div className="lang-chips" role="group" aria-label="스크롤 속도">
+          {SPEED_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              className={`fchip ${scrollSpeed === o.value ? "on" : ""}`}
+              aria-pressed={scrollSpeed === o.value}
+              onClick={() => updateSettings({scrollSpeed: o.value})}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        {s.scroll && s.scroll.overflow ? (
+          <div className="actions">
+            <button type="button" className="btn ghost small-btn" onClick={() => stepScroll(-1)}>
+              ◀ 이전
+            </button>
+            <button type="button" className="btn ghost small-btn" onClick={() => stepScroll(1)}>
+              다음 ▶
+            </button>
+          </div>
+        ) : null}
+        {s.scroll && s.scroll.visible.length > 0 ? (
+          <pre className="glass-mini" aria-label="안경 지금 화면">
+            {(s.scroll.overflow ? `[${s.scroll.window}/${s.scroll.windows}]\n` : "") + s.scroll.visible.join("\n")}
+          </pre>
+        ) : null}
+        <p className="muted small">
+          번역·원문이 4줄을 넘으면 안경이 <b>한 줄씩 자동으로 스크롤</b>하며 전체 문장을 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로
+          순환). 새 문장이 시작되면 그 문장 첫 줄로 바로 이동합니다.
         </p>
       </section>
 
@@ -295,14 +364,16 @@ export function App() {
 
       {/* ── 4) 안경 화면 도움말 ───────────────────────────────── */}
       <section className="card help">
-        <h2>안경 화면</h2>
+        <h2>안경 화면 (자동 스크롤 — v1.2.0)</h2>
         <ul>
-          <li>최근 확정된 번역 3~4줄 아래에 지금 듣고 있는 줄이 실시간으로 붙습니다.</li>
+          <li>최근 문장(직전 문장 + 지금 듣는/마지막 문장)을 안경 폭에 맞춰 줄바꿈해 보여 줍니다.</li>
+          <li>4줄을 넘으면 첫 줄에 <b>[2/5]</b> 진행 표시가 붙고, 나팸지 3줄씩 한 줄씩 <b>자동 스크롤</b>하며 전체 문장을 순서대로 보여 줍니다 (기본 2.5초 · 폰에서 느리게 4초 / 보통 2.5초 / 빠르게 1.5초 및 ON/OFF).</li>
           <li>
             원문 함께 보기가 켜져 있으면 <b>원문</b> 아래에 <b>→ 번역</b> 줄이 붙습니다.
           </li>
+          <li>새 문장이 시작되면 그 문장의 첫 줄부터 보여 줍니다.</li>
           <li>아무 말도 없을 때는 “🎧 듣는 중…”과 언어 방향만 보입니다.</li>
-          <li>일시정지 중에는 아래에 <b>⏸ 일시정지</b>가 표시됩니다.</li>
+          <li>일시정지 중에는 <b>⏸ 일시정지</b> 줄이 표시됩니다.</li>
         </ul>
         <h2>안경 조작 (G2)</h2>
         <ul>

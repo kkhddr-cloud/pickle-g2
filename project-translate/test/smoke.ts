@@ -22,7 +22,7 @@ import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
 import type {TranscriptionData, TranslationData} from "@mentra/miniapp/background"
 import type {AppState, Channels} from "../src/shared/channels"
-import {getStateForTest, startMiniapp} from "../src/background/app"
+import {getStateForTest, scrollTickForTest, startMiniapp, stopTimersForTest} from "../src/background/app"
 
 type El = {id?: string; type?: string; text: string; box?: Record<string, number>; style?: Record<string, unknown>}
 type Fake = ReturnType<typeof fakeSession<Channels>>
@@ -49,17 +49,21 @@ function board(fake: Fake) {
   const el = frame[0] as El
   assert.equal(el.type, "text")
   assert.equal(el.id, "tr")
-  assert.deepEqual(el.box, {x: 8, y: 6, w: 560, h: 276}, "board box = canvas inset 8px / 6px")
-  assert.equal(el.style?.textWindow, "end", "newest text stays visible at the bottom")
+  assert.deepEqual(el.box, {x: 4, y: 6, w: 568, h: 276}, "v1.2.0: board box uses the wider row (4px side margins)")
+  assert.equal(el.style?.textWindow, "start", "v1.2.0: rows are our own window top-down")
   assert.equal(el.style?.breakMode, "word")
-  return {el, lines: el.text.split("\n")}
+  const lines = el.text.split("\n")
+  assert.equal(el.style?.maxLines, lines.length, "maxLines matches the rows drawn (never clipped)")
+  return {el, lines}
 }
 
+/** v1.2.0 — G2 width units: Korean/CJK = 2, ASCII = 1. */
 function em(text: string): number {
   let n = 0
-  for (const ch of text) n += ch.charCodeAt(0) < 0x80 ? 0.55 : 1
+  for (const ch of text) n += ch.charCodeAt(0) < 0x80 ? 1 : 2
   return n
 }
+const LINE_MAX_UNITS = 54
 
 /** Let the background's async event chain (render → persist → push) finish. */
 async function tick(fake: Fake, ms = 15): Promise<void> {
@@ -176,9 +180,20 @@ async function main() {
   let st = await stateOf(fake)
   assert.deepEqual(
     st.settings,
-    {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false},
-    "defaults",
+    {
+      sourceLang: "auto",
+      targetLang: "ko",
+      showOriginal: true,
+      paused: false,
+      keepEnglishRaw: false,
+      autoScroll: true,
+      scrollSpeed: "normal",
+    },
+    "defaults (v1.2.0: auto-scroll on · normal 2.5s)",
   )
+  // The middle sections drive scroll steps explicitly; real timers stay off.
+  st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: false}})) as AppState
+  assert.equal(st.settings.autoScroll, false, "auto-scroll can be turned off")
   assert.equal(st.lastSource, "", "no receive source before the first line")
   assert.equal(st.history.length, 0)
   assert.equal(st.liveLine, "")
@@ -219,7 +234,7 @@ async function main() {
   assert.equal(st.liveOriginal, "Hello, where are you going?", "interim original streams into liveOriginal")
   let lines = board(fake).lines
   assert.deepEqual(lines, ["Hello, where are you going?", "→ 안녕하세요, 어디 가세요?"], "원문\\n→ 번역 on the glasses")
-  assert.ok(lines.every((l) => em(l) <= 18 + 1e-9), "every row fits the 18em glasses row")
+  assert.ok(lines.every((l) => em(l) <= LINE_MAX_UNITS + 1e-9), "every row fits the 54-unit glasses row")
   assert.equal((await stateOf(fake)).displayDebug, "안경: 576×288 · displayed")
 
   // Final of the same utterance → history, live cleared.
@@ -277,7 +292,8 @@ async function main() {
   await tick(fake)
   st = await stateOf(fake)
   assert.equal(st.settings.showOriginal, true)
-  assert.equal(board(fake).lines.length, 5, "originals back: 2 rows × 2 + 1 row")
+  assert.equal(board(fake).lines.length, 4, "originals back: 5 rows → [3/3] + 3-row window on one screen")
+  assert.equal(board(fake).lines[0], "[3/3]", "progress indicator while scrolling")
 
   // long_press → pause: subscription torn down, pause row shown, events ignored.
   fake.emit(fake.session.input.onTouch, {kind: "long_press"})
@@ -316,7 +332,7 @@ async function main() {
 
   // ── D) Language chips (setSettings) → re-subscribe ───────────────────────
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "en", targetLang: "ja", showOriginal: true, paused: false, keepEnglishRaw: false},
+    settings: {sourceLang: "en", targetLang: "ja", showOriginal: true, paused: false, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })) as AppState
   await tick(fake)
   assert.equal(st.subscription, "● 번역 중 · 영어 → 일본어")
@@ -339,7 +355,7 @@ async function main() {
 
   // Back to auto, target Chinese → to("zh-CN").
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false, keepEnglishRaw: false},
+    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })) as AppState
   await tick(fake)
   assert.equal(activeTo, 1, "auto source → to() again")
@@ -348,13 +364,13 @@ async function main() {
 
   // Paused through settings → no subscription; unpaused → subscribed again.
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: true, keepEnglishRaw: false},
+    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: true, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })) as AppState
   await tick(fake)
   assert.equal(active(), 0, "paused from the UI → unsubscribed")
   assert.equal(board(fake).lines[board(fake).lines.length - 1], "⏸ 일시정지 · 길게 눌러 재개")
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false, keepEnglishRaw: false},
+    settings: {sourceLang: "auto", targetLang: "zh", showOriginal: true, paused: false, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })) as AppState
   await tick(fake)
   assert.equal(activeTo, 1, "unpaused from the UI → subscribed again")
@@ -362,7 +378,7 @@ async function main() {
 
   // Unknown language codes fall back to the defaults and re-subscribe to ko.
   st = (await fake.request("setSettings", {
-    settings: {sourceLang: "fr" as never, targetLang: "de" as never, showOriginal: true, paused: false, keepEnglishRaw: false},
+    settings: {sourceLang: "fr" as never, targetLang: "de" as never, showOriginal: true, paused: false, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })) as AppState
   await tick(fake)
   assert.equal(st.settings.sourceLang, "auto", "unknown source language → auto")
@@ -370,7 +386,7 @@ async function main() {
   assert.equal(toCalls[toCalls.length - 1], "ko-KR", "re-subscribed to the Korean target")
   assert.equal(active(), 1, "still exactly one live subscription")
 
-  // ── E) Wrapping + row budget (7 rows on G2) ──────────────────────────────
+  // ── E) Wrapping + row budget + v1.2.0 auto-scroll ────────────────────────
   st = (await fake.request("clearHistory", {})) as AppState
   await tick(fake)
   assert.equal(st.history.length, 0)
@@ -380,22 +396,99 @@ async function main() {
     "빠른 갈색 여우가 아침 식사 전에 매일 아침 강둑 근처에서 게으른 개를 뛰어넘습니다 그리고 다시 집으로 돌아옵니다"
   await emitTo(tr(longTr, {originalText: longOrig}))
   lines = board(fake).lines
-  assert.ok(lines.length <= 7, `row budget: ${lines.length} rows`)
-  assert.ok(lines.length >= 6, "a long sentence wraps across several rows")
-  assert.ok(lines.every((l) => em(l) <= 18 + 1e-9), "wrapped rows never exceed 18em")
-  assert.equal(lines[lines.length - 1]?.endsWith("돌아옵니다") || lines[lines.length - 1]?.endsWith("→"), true)
-  assert.ok(lines.join(" ").includes("→"), "translation rows carry the arrow")
+  assert.equal(lines.length, 4, "v1.2.0: one screen = [w/n] + 3 content rows")
+  assert.match(lines[0] || "", /^\[\d+\/\d+\]$/, "progress indicator on the first row")
+  const scrollRows = lines.slice(1)
+  assert.ok(scrollRows.every((l) => em(l) <= LINE_MAX_UNITS + 1e-9), "v1.2.0: wrapped rows fill up to 54 units (Korean 27자) and never exceed it")
+  st = await stateOf(fake)
+  assert.ok((st.scroll?.rows || 0) > 4, "a long sentence wraps across more rows than one screen")
+  assert.ok(st.scroll?.overflow, "overflow → auto-scroll windows")
+  assert.equal(st.scroll?.window, (st.scroll?.row || 0) + 1, "window number follows the row")
+  assert.equal(st.scroll?.visible.length, 3, "3 content rows visible")
+  assert.equal(lines[1], st.scroll?.visible[0], "first window starts at the sentence's first row")
 
-  // Four more finals → the board keeps only the newest window (7 rows), newest last.
+  // Auto-scroll off: the window stays at the first row of the sentence.
+  const windows = st.scroll?.windows || 0
+  const firstWindow = board(fake).lines.join("\n")
+  await scrollTickForTest()
+  await tick(fake)
+  assert.equal(board(fake).lines.join("\n"), firstWindow, "auto-scroll off → timer step does nothing")
+
+  // Turn auto-scroll on → each tick slides the window down one row.
+  st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: true, scrollSpeed: "fast"}})) as AppState
+  assert.equal(st.settings.scrollSpeed, "fast")
+  assert.equal(st.scroll?.window, 1, "new content starts on its first row")
+  await scrollTickForTest()
+  await tick(fake)
+  st = await stateOf(fake)
+  assert.equal(st.scroll?.row, 1, "tick → one row down")
+  assert.equal(board(fake).lines[0], `[2/${windows}]`, "progress indicator follows the window")
+  assert.deepEqual(
+    board(fake).lines.slice(1),
+    st.scroll?.visible,
+    "visible rows = the window the phone preview shows",
+  )
+
+  // Walk to the last window (we are on window 2) → one extra tick holds, the next loops to the top.
+  for (let i = 0; i < windows - 2; i++) await scrollTickForTest()
+  st = await stateOf(fake)
+  assert.equal(st.scroll?.window, windows, "reached the last window")
+  await scrollTickForTest()
+  st = await stateOf(fake)
+  assert.equal(st.scroll?.window, windows, "holds on the last window for one interval")
+  await scrollTickForTest()
+  st = await stateOf(fake)
+  assert.equal(st.scroll?.window, 1, "then loops back to the first window")
+  assert.equal(board(fake).lines[0], `[1/${windows}]`)
+
+  // Sorted order: every row of the sentence is eventually shown (nothing clipped).
+  const seen = new Set<string>()
+  for (let i = 0; i < windows; i++) {
+    for (const l of (await stateOf(fake)).scroll?.visible || []) seen.add(l)
+    await scrollTickForTest()
+  }
+  const allRows = seen.size
+  assert.equal(allRows, st.scroll?.rows, "every wrapped row is shown across the windows")
+  assert.ok([...seen].some((l) => l.startsWith("→")), "translation rows carry the arrow")
+  assert.ok([...seen].some((l) => l.endsWith("돌아옵니다")), "the end of the long translation is shown too")
+  await scrollTickForTest()
+  st = await stateOf(fake)
+  assert.equal(st.scroll?.window, 1, "back at the top after the full walk")
+
+  // Manual step RPC (phone buttons): next / previous wrap around.
+  st = (await fake.request("scrollStep", {delta: 1})) as AppState
+  assert.equal(st.scroll?.window, 2, "scrollStep +1")
+  st = (await fake.request("scrollStep", {delta: -1})) as AppState
+  assert.equal(st.scroll?.window, 1, "scrollStep -1")
+  st = (await fake.request("scrollStep", {delta: -1})) as AppState
+  assert.equal(st.scroll?.window, windows, "scrollStep -1 at the top wraps to the end")
+
+  // Four more finals → only the latest sentence blocks stay; the newest starts on its last window.
   for (let i = 1; i <= 4; i++) {
     await emitTo(tr(`새 문장 ${i}입니다`, {originalText: `New sentence number ${i}`}))
   }
   lines = board(fake).lines
-  assert.equal(lines.length, 7, "board capped at 7 rows")
+  assert.equal(lines.length, 4, "4 short blocks (8 rows) → [w/n] + 3-row window")
+  assert.match(lines[0] || "", /^\[6\/6\]$/, "snapped to the newest block (last window)")
   assert.equal(lines[lines.length - 1], "→ 새 문장 4입니다", "newest translation is the bottom row")
   assert.equal(lines[lines.length - 2], "New sentence number 4", "its original sits right above")
-  assert.equal(lines.some((l) => l.includes("fox")), false, "old lines scroll off the board")
-  assert.equal((await stateOf(fake)).history.length, 5, "history keeps all 5 lines")
+  assert.equal(lines.some((l) => l.includes("fox")), false, "old sentences scroll off the glasses")
+  st = await stateOf(fake)
+  assert.equal(st.history.length, 5, "history keeps all 5 lines")
+
+  // Real timer: fast = 1.5s per row (the same path the glasses use).
+  st = (await fake.request("scrollStep", {delta: -1})) as AppState
+  assert.equal(st.scroll?.window, 5, "manual step back to window 5")
+  st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: true, scrollSpeed: "fast"}})) as AppState
+  assert.equal(st.scroll?.window, 5, "toggling auto-scroll keeps the reading position")
+  await sleep(1650)
+  await tick(fake)
+  st = await stateOf(fake)
+  assert.equal(st.scroll?.window, 6, "1.5s later the timer slid one row")
+
+  // Leave auto-scroll off + timers stopped for the remaining sections.
+  st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: false, scrollSpeed: "normal"}})) as AppState
+  stopTimersForTest()
 
   // ── F) Display diagnostics + UI RPCs ─────────────────────────────────────
   rendersBefore = renderCalls(fake).length
@@ -487,7 +580,7 @@ async function main() {
   setCapabilities(fake3, G2_CAPS)
   await tick(fake3)
   await fake3.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false},
+    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })
   await fake3.request("clearHistory", {})
   await tick(fake3)
@@ -646,7 +739,7 @@ async function main() {
 
   // H9) keepEnglishRaw ON → English shown raw, no translation call.
   await fake3.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: true},
+    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: true, autoScroll: false, scrollSpeed: "normal"},
   })
   await tick(fake3)
   assert.equal((await stateOf(fake3)).settings.keepEnglishRaw, true, "keepEnglishRaw toggled on")
@@ -662,7 +755,7 @@ async function main() {
 
   // H10) keepEnglishRaw OFF; Google gives an empty result → MyMemory fallback.
   await fake3.request("setSettings", {
-    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false},
+    settings: {sourceLang: "auto", targetLang: "ko", showOriginal: true, paused: false, keepEnglishRaw: false, autoScroll: false, scrollSpeed: "normal"},
   })
   await tick(fake3)
   googleMode = "empty"

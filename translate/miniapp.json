@@ -1,9 +1,9 @@
 {
   "$schema": "./node_modules/@mentra/miniapp-cli/schema/miniapp.schema.json",
   "packageName": "io.github.kkhddr_cloud.pickle_translate",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "name": "피클 G2 실시간 번역",
-  "description": "Even Realities G2 안경 마이크로 들리는 외국어를 실시간으로 번역해 안경 화면에 띄우고(출발어 자동 감지·도착어 선택·원문 함께 보기), 번역 스트림이 없거나 원문만 보내면 음성인식+직접 번역으로 채우며(영어는 원문 그대로 옵션), 폰 앱에서 번역 기록을 확인하고 비우는 실시간 번역 미니앱",
+  "description": "Even Realities G2 안경 마이크로 들리는 외국어를 실시간으로 번역해 안경 화면에 띄우고(출발어 자동 감지·도착어 선택·원문 함께 보기), 번역 스트림이 없거나 원문만 보내면 음성인식+직접 번역으로 채우며(영어는 원문 그대로 옵션), 폰 앱에서 번역 기록을 확인하고 비우는 실시간 번역 미니앱 · v1.2.0 안경 자동 스크롤(4줄을 넘는 번역·원문을 한 줄씩 슬라이드·[w/n] 진행 표시·속도 4초/2.5초/1.5초)",
   "icon": "icon.png",
   "type": "standard",
   "minHostVersion": "3.5.0",
@@ -35,10 +35,15 @@
     }
   ],
   "bundle": {
-    "url": "io.github.kkhddr_cloud.pickle_translate-1.1.0-ad8bf568.zip",
-    "sha256": "ad8bf568bb6bd01993af6befb772de8ac4ab0316ea3431826bc519d250cb0da3"
+    "url": "io.github.kkhddr_cloud.pickle_translate-1.2.0-2960e745.zip",
+    "sha256": "2960e745cdf62ba5399856b4d68044e3b2699be20c03be4ae793c674754f728a"
   },
   "versions": [
+    {
+      "version": "1.2.0",
+      "url": "io.github.kkhddr_cloud.pickle_translate-1.2.0-2960e745.zip",
+      "sha256": "2960e745cdf62ba5399856b4d68044e3b2699be20c03be4ae793c674754f728a"
+    },
     {
       "version": "1.1.0",
       "url": "io.github.kkhddr_cloud.pickle_translate-1.1.0-ad8bf568.zip",

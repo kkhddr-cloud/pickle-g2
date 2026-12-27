@@ -821,3 +821,18 @@ h2 {
   padding: 1px 8px;
   color: var(--muted);
 }
+
+/* ── v1.2.0 안경 자동 스크롤 ─────────────────────────────── */
+.glass-mini {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #0b0d12;
+  color: #e6edf7;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  border: 1px solid var(--line);
+}
