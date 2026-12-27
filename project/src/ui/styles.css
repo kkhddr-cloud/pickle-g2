@@ -731,3 +731,52 @@ h2 {
 .db-history .items {
   gap: 6px;
 }
+
+/* ── v1.2.0 자동 스크롤 · 긴 글/피클 답변 ─────────────────── */
+.scroll-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 4px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card2);
+}
+
+.scroll-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scroll-step {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.glass-mini {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #0b0d12;
+  color: #e6edf7;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  border: 1px solid var(--line);
+}
+
+.doc-card .big-actions {
+  margin-top: 8px;
+}
+
+.doc-card .actions {
+  margin-top: 8px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}

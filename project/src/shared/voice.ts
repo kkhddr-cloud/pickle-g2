@@ -34,6 +34,10 @@ export type DictateCommand =
   | "show"
   | "shareNotes"
   | "clearBoard"
+  | "scrollOff"
+  | "scrollOn"
+  | "scrollNext"
+  | "scrollTop"
   | null
 
 export interface VoiceResult {
@@ -236,6 +240,17 @@ const DELETE_LAST_PHRASES = ["방금삭제", "마지막삭제", "방금지워", 
 const SHARE_PHRASES = ["피클로보내", "피클보내", "메모보내", "기록보내", "공유해", "저장하고보내"]
 const CLEAR_BOARD_PHRASES = ["새로시작", "전체삭제", "모두지워", "다지워", "화면비워", "메모비워", "초기화"]
 
+// v1.2.0 — 자동 스크롤 제어 ("스크롤 멈춰" / "스크롤 켜" / "다음" / "다시 처음").
+const SCROLL_OFF_PHRASES = ["스크롤멈춰", "스크롤멈춤", "스크롤꺼", "스크롤정지", "스크롤중지", "자동스크롤꺼", "자동스크롤멈춰", "스크롤하지마"]
+const SCROLL_ON_PHRASES = ["스크롤켜", "스크롤시작", "스크롤다시", "자동스크롤켜", "스크롤재시작"]
+const SCROLL_NEXT_PHRASES = ["다음", "다음줄", "스크롤다음", "스크롤내려", "다음내용", "다음줄로"]
+const SCROLL_TOP_PHRASES = ["다시처음", "처음으로", "처음부터", "다시처음부터", "맨위", "맨위로", "맨처음", "스크롤처음", "처음"]
+
+/** v1.2.0 — is this control command a scroll command? */
+export function isScrollCommand(cmd: DictateCommand): cmd is "scrollOff" | "scrollOn" | "scrollNext" | "scrollTop" {
+  return cmd === "scrollOff" || cmd === "scrollOn" || cmd === "scrollNext" || cmd === "scrollTop"
+}
+
 /**
  * Command phrases are matched against the space-free utterance. Short single
  * words ("지워", "삭제") must be the whole utterance; longer phrases may carry
@@ -268,9 +283,14 @@ export function matchDictationCommand(raw: string): DictateCommand {
   // v1.0.6: "메모 보내" carries the wake word 메모 → must match here before dictation.
   if (matchesCmd(compact, SHARE_PHRASES)) return "shareNotes"
   if (matchesCmd(compact, CLEAR_BOARD_PHRASES)) return "clearBoard"
-  if (matchesCmd(compact, DELETE_LAST_PHRASES)) return "deleteLast"
+  // v1.2.0 — scroll controls. Page commands ("다음 페이지") win over bare "다음".
   if (matchesCmd(compact, NEXT_PHRASES)) return "nextPage"
   if (matchesCmd(compact, PREV_PHRASES)) return "prevPage"
+  if (matchesCmd(compact, SCROLL_OFF_PHRASES)) return "scrollOff"
+  if (matchesCmd(compact, SCROLL_ON_PHRASES)) return "scrollOn"
+  if (matchesCmd(compact, SCROLL_TOP_PHRASES)) return "scrollTop"
+  if (matchesCmd(compact, SCROLL_NEXT_PHRASES)) return "scrollNext"
+  if (matchesCmd(compact, DELETE_LAST_PHRASES)) return "deleteLast"
   if (matchesCmd(compact, HIDE_PHRASES)) return "hide"
   if (matchesCmd(compact, SHOW_PHRASES)) return "show"
   return null

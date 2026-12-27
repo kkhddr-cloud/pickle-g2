@@ -1,10 +1,16 @@
 import {useEffect, useRef, useState, type ChangeEvent} from "react"
-import type {AppState, DictateFilter, Settings} from "../shared/channels"
+import type {AppState, DictateFilter, ScrollSpeed, Settings} from "../shared/channels"
 
 const FILTER_OPTIONS: Array<{value: DictateFilter; label: string; example: string}> = [
   {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "메모 9104 임신"'},
   {value: "smart", label: "개체·축산 자동", example: '"3745 1624" / "9104 임신"'},
   {value: "all", label: "전부", example: '"3745 1624" / "9104 임신" (무엇이든 받아씀)'},
+]
+
+const SPEED_OPTIONS: Array<{value: ScrollSpeed; label: string}> = [
+  {value: "slow", label: "느리게 4초"},
+  {value: "normal", label: "보통 2.5초"},
+  {value: "fast", label: "빠르게 1.5초"},
 ]
 
 function filterInfo(f: DictateFilter): {value: DictateFilter; label: string; example: string} {
@@ -42,6 +48,8 @@ export function App() {
   const [dbPaste, setDbPaste] = useState("")
   const [lookupQuery, setLookupQuery] = useState("")
   const [confirmClearDb, setConfirmClearDb] = useState(false)
+  const [docTitle, setDocTitle] = useState("")
+  const [docText, setDocText] = useState("")
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const showToast = (msg: string): void => {
@@ -268,7 +276,7 @@ export function App() {
     s.lastVoice ||
     (s.settings.voiceControl
       ? s.settings.dictateEnabled
-        ? `말해보세요: ${curFilter.example} · "3745 완료" · "조회 3157" · "피클로 보내" · "새로 시작"`
+        ? `말해보세요: ${curFilter.example} · "3745 완료" · "조회 3157" · "스크롤 멈춰/켜" · "다음" · "피클로 보내" · "새로 시작"`
         : '받아쓰기 꺼짐 — "3745 완료" 체크는 됨 · "받아쓰기 켜"로 켜기'
       : "음성 체크 꺼짐 (설정에서 켜기)")
 
@@ -339,6 +347,50 @@ export function App() {
     void run(mentra.request("closeHistory", {}))
   }
 
+  // ── v1.2.0 자동 스크롤 · 긴 글/피클 답변 ───────────────────────────
+  const autoScrollOn = s.settings.autoScroll !== false
+  const scrollSpeed: ScrollSpeed = s.settings.scrollSpeed || "normal"
+
+  const submitDoc = async (): Promise<void> => {
+    const text = docText.trim()
+    if (!text) return
+    try {
+      setError(null)
+      await mentra.request("showDoc", {text, title: docTitle.trim()})
+      const next = await mentra.request("rerender", {})
+      setState(next)
+      showToast("안경에 띄웠어요 — 자동으로 스크롤해요")
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const closeDoc = (): void => {
+    void run(mentra.request("closeDoc", {}))
+  }
+
+  const pasteDocFromClipboard = async (): Promise<void> => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const t = await navigator.clipboard.readText()
+        if (t && t.trim()) {
+          setDocText(t)
+          showToast("클립보드에서 붙여넣음")
+          return
+        }
+        showToast("클립보드가 비어 있어요")
+        return
+      }
+    } catch {
+      // fall through
+    }
+    showToast("붙여넣으려면 입력창을 길게 눌러 붙여넣기")
+  }
+
+  const stepScroll = (delta: number): void => {
+    void run(mentra.request("scrollStep", {delta}))
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -388,6 +440,55 @@ export function App() {
               ? "목록 없음"
               : `${s.sourceId && s.sourceId.indexOf("notif:") === 0 ? "알림에서 고정" : "붙여넣은 목록"} · ✓ ${done}/${total}`}
           </span>
+        </div>
+
+        {/* v1.2.0 — 안경 자동 스크롤 ON/OFF + 속도 */}
+        <div className="scroll-controls">
+          <button
+            type="button"
+            className={`btn dictate-toggle ${autoScrollOn ? "on" : "off"}`}
+            aria-pressed={autoScrollOn}
+            onClick={() => updateSettings({autoScroll: !autoScrollOn})}
+          >
+            {autoScrollOn ? "🖱 자동 스크롤 ON" : "⏸ 자동 스크롤 OFF"}
+          </button>
+          <div className="filter-chips" role="group" aria-label="스크롤 속도">
+            {SPEED_OPTIONS.map((o) => (
+              <button
+                key={o.value}
+                type="button"
+                className={`fchip ${scrollSpeed === o.value ? "on" : ""}`}
+                aria-pressed={scrollSpeed === o.value}
+                onClick={() => updateSettings({scrollSpeed: o.value})}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
+          <div className="scroll-status">
+            <span className="muted small">
+              {s.scroll
+                ? s.scroll.overflow
+                  ? `안경 화면 [${s.scroll.window}/${s.scroll.windows}] · ${s.scroll.rows}줄을 4줄씩 ${autoScrollOn ? (scrollSpeed === "slow" ? "4초" : scrollSpeed === "fast" ? "1.5초" : "2.5초") + "마다" : "멈춤"}`
+                  : `안경 화면 1/1 · ${s.scroll.rows}줄 (한 화면에 다 보임)`
+                : "안경에 표시할 내용 없음"}
+            </span>
+            {s.scroll && s.scroll.overflow ? (
+              <span className="scroll-step">
+                <button type="button" className="btn ghost small-btn" onClick={() => stepScroll(-1)}>
+                  ◀ 이전
+                </button>
+                <button type="button" className="btn ghost small-btn" onClick={() => stepScroll(1)}>
+                  다음 ▶
+                </button>
+              </span>
+            ) : null}
+          </div>
+          {s.scroll && s.scroll.visible.length > 0 && s.scroll.kind !== "doc" ? (
+            <pre className="glass-mini" aria-label="안경 지금 화면">
+              {"[" + (s.scroll.window) + "/" + (s.scroll.windows) + "] " + s.scroll.header + "\n" + s.scroll.visible.join("\n")}
+            </pre>
+          ) : null}
         </div>
 
         {total === 0 ? (
@@ -454,6 +555,63 @@ export function App() {
             {confirmClear ? "정말 전체 지우기" : "전체 지우기"}
           </button>
         </div>
+      </section>
+
+      {/* ── 1.5) 📄 긴 글 · 피클 답변 안경에 띄우기 (v1.2.0) ───────── */}
+      <section className="card doc-card">
+        <div className="card-head">
+          <h2>📄 긴 글 · 피클 답변 안경에 띄우기</h2>
+          <span className="muted small">
+            {s.doc && s.scroll && s.scroll.kind === "doc"
+              ? `안경에 표시 중 [${s.scroll.window}/${s.scroll.windows}]`
+              : "4줄을 넘으면 자동 스크롤"}
+          </span>
+        </div>
+        <input
+          className="input"
+          type="text"
+          placeholder="제목 (선택 — 예: 피클 답변, 진료 메모)"
+          value={docTitle}
+          onChange={(e) => setDocTitle(e.target.value)}
+        />
+        <textarea
+          className="textarea"
+          rows={5}
+          placeholder="피클 채팅 답변이나 긴 글을 여기에 붙여넣으세요. 줄바꿈대로 안경에 맞춰 줄을 나누고, 4줄을 넘으면 2.5초마다 한 줄씩 자동으로 스크롤하며 끝까지 보여 줍니다."
+          value={docText}
+          onChange={(e) => setDocText(e.target.value)}
+        />
+        <div className="big-actions">
+          <button type="button" className="btn ghost big" onClick={() => void pasteDocFromClipboard()}>
+            📋 클립보드 붙여넣기
+          </button>
+          <button type="button" className="btn primary big" disabled={!docText.trim()} onClick={() => void submitDoc()}>
+            안경으로 보내기
+          </button>
+        </div>
+        {s.doc && s.scroll && s.scroll.kind === "doc" ? (
+          <>
+            <pre className="glass-mini" aria-label="안경 지금 화면">
+              {"[" + s.scroll.window + "/" + s.scroll.windows + "] " + s.scroll.header + "\n" + s.scroll.visible.join("\n")}
+            </pre>
+            <div className="actions">
+              <button type="button" className="btn ghost small-btn" onClick={() => stepScroll(-1)}>
+                ◀ 이전
+              </button>
+              <button type="button" className="btn ghost small-btn" onClick={() => stepScroll(1)}>
+                다음 ▶
+              </button>
+              <button type="button" className="btn ghost small-btn" onClick={closeDoc}>
+                긴 글 닫기 (체크리스트로)
+              </button>
+            </div>
+          </>
+        ) : null}
+        <p className="muted small">
+          긴 글은 체크리스트·받아쓰기를 건드리지 않고 안경에 따로 띄워요(공개 저장소에는 저장되지 않음). 안경을{" "}
+          <b>한 번 탭</b>하거나 <b>"닫아"</b>라고 말해도 닫힙니다. 말로 <b>"스크롤 멈춰"</b> · <b>"스크롤 켜"</b> ·{" "}
+          <b>"다음"</b> · <b>"다시 처음"</b>도 돼요.
+        </p>
       </section>
 
       {/* ── 2) 현장 받아쓰기 (체크리스트와 항상 함께) ─────────── */}
@@ -913,12 +1071,13 @@ export function App() {
 
       {/* ── 6) 안경 조작 도움말 ─────────────────────────────────── */}
       <section className="card help">
-        <h2>안경 화면 (한 화면에 체크 + 받아쓰기)</h2>
+        <h2>안경 화면 (자동 스크롤 — v1.2.0)</h2>
         <ul>
-          <li>머리글 1줄: <b>✓완료/전체 · ✎메모수 · 🎙대기|자동|전체|꺼짐</b></li>
-          <li>둘 다 있으면 위쪽 체크리스트 3줄(현재 페이지) + 아래쪽 최신 받아쓰기 3줄(✎)</li>
-          <li>체크리스트만 있으면 체크리스트 최대 6줄, 받아쓰기만 있으면 최신 받아쓰기 6줄</li>
-          <li>새 문장이 들어오면 옛 줄은 위로 밀려나고 새 줄이 맨 아래에 바로 보입니다 (자동 스크롤)</li>
+          <li>머리글 1줄: <b>✓완료/전체 · ✎메모수 · 🎙대기|자동|전체|꺼짐</b> + 스크롤 중이면 <b>[2/5]</b> 진행 표시</li>
+          <li>본문 최대 4줄(머리글 포함 5줄) — 긴 줄은 한 줄 약 20자로 자동 줄바꿈되고, 4줄을 넘으면 <b>자동 스크롤</b>로 한 줄씩 내려가며 전체를 순서대로 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로 순환)</li>
+          <li>기본 <b>보통 2.5초</b>당 1줄 · 폰에서 <b>느리게 4초 / 보통 2.5초 / 빠르게 1.5초</b>와 ON/OFF 선택 (기본 ON)</li>
+          <li>둘 다 있으면 위쪽 체크리스트 3줄(현재 페이지) + 아래쪽 최신 받아쓰기 3줄(✎) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
+          <li>새 문장이 들어오면 안경은 맨 아래(최신)로 바로 이동합니다</li>
         </ul>
         <h2>안경 조작법 (G2)</h2>
         <ul>
@@ -966,12 +1125,21 @@ export function App() {
             띄운 뒤 백지로 (필터·받아쓰기 ON/OFF와 무관하게 동작, 메모에 안 쌓임)
           </li>
           <li>
+            <b>"스크롤 멈춰"</b> / <b>"스크롤 꺼"</b> → 자동 스크롤 멈춤 · <b>"스크롤 켜"</b> → 다시 켬 ·{" "}
+            <b>"다음"</b> → 한 줄 내려서 다음으로 · <b>"다시 처음"</b> / <b>"처음으로"</b> → 맨 처음으로
+          </li>
+          <li>
             <b>개체 이력 조회</b>: <b>"조회 3157"</b> / <b>"3157 조회"</b> / <b>"이력 3157"</b> / <b>"3157 이력"</b> /{" "}
             <b>"3157번"</b> / <b>"소 3157"</b> / <b>"다솜목장 4496"</b>(농장명) → 안경에 이력 표시 (마지막 수정일·경과일·차수 · KPN·감정 ·
             특이사항). 이력 DB가 있고 체크리스트에 없는 번호면 <b>"3157"</b>만 말해도 조회. 여러 농장에 같은 번호가 있으면 2~4건을
             각 2줄로 요약하고, 없으면 "등록된 개체 없음", DB가 없으면 "이력 DB 없음 · 폰에서 파일 불러오기". 이력 화면에서{" "}
             <b>한 번 탭</b> 또는 <b>"닫아"</b> / <b>"목록"</b> / <b>"체크리스트"</b> / <b>"복귀"</b> → 보드로 복귀
           </li>
+        </ul>
+        <h2>📄 긴 글 · 피클 답변</h2>
+        <ul>
+          <li>피클 채팅 답변을 복사해 <b>📄 긴 글</b> 카드에 붙여넣고 <b>안경으로 보내기</b> → 안경에 줄바꿈 그대로 띄우고 4줄을 넘으면 자동 스크롤로 끝까지 보여 줍니다</li>
+          <li>머리글은 <b>📄 제목 [2/5]</b> · 안경 한 번 탭 또는 <b>"닫아"</b>로 닫고 체크리스트로 복귀</li>
         </ul>
         <p className="muted small">
           안경 화면은 시간이 지나도 사라지지 않고, 다른 앱이 화면을 가져가면 2초 뒤 다시 띄웁니다.

@@ -22,21 +22,39 @@ import type {
   DictateFilter,
   DictationNote,
   DisplayDiagnostics,
+  DocView,
   HistoryView,
   PickleNotification,
+  ScrollState,
   Settings,
 } from "../shared/channels"
 import {farmNamesOf, historyLines, parseCowDb, searchCows, todayISO} from "../shared/cowdb"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
 import {
+  HEADER_MAX_UNITS,
+  LINE_MAX_UNITS,
+  SCROLL_INTERVAL_MS,
+  SCROLL_SPEED_LABEL,
+  charWidth,
+  normalizeScrollSpeed,
+  scrollIndicator,
+  scrollInfoFor,
+  scrollMaxRow,
+  textWidth,
+  wrapText,
+  type ScrollInfo,
+} from "../shared/scroll"
+import {
   dictationNumbers,
   filterDictation,
   findItemIndexesByNumber,
   isHistoryClose,
+  isScrollCommand,
   matchDictationCommand,
   normalizeDictation,
   parseCowLookup,
   parseVoice,
+  type DictateCommand,
 } from "../shared/voice"
 
 const STORAGE_KEY = "pickleG2.state.v1"
@@ -44,8 +62,8 @@ const STORAGE_KEY = "pickleG2.state.v1"
 const COWDB_KEY = "pickleG2.cowDb.v1"
 const MAX_NOTIFICATIONS = 30
 const MAX_NOTES = 200
-/** One glasses text line fits about this many em (Korean glyph = 1em, ASCII ≈ 0.55em). */
-const LINE_MAX_EM = 20
+/** v1.2.0 — body rows visible on the glasses at once (header 1 + 4 = 5 rows on G2). */
+const SCROLL_VIEW_ROWS = 4
 
 const DEFAULT_SETTINGS: Settings = {
   keywords: ["[", "수정", "권영학", "여성일", "체크"],
@@ -58,6 +76,9 @@ const DEFAULT_SETTINGS: Settings = {
   dictateFilter: "trigger",
   // v1.1.0: DB가 로드돼 있으면 체크리스트에 없는 4자리 숫자 단독 발화도 이력 조회.
   cowBareLookup: true,
+  // v1.2.0: 4줄을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
+  autoScroll: true,
+  scrollSpeed: "normal",
 }
 
 function defaultSettings(): Settings {
@@ -70,6 +91,8 @@ function defaultSettings(): Settings {
     dictateEnabled: DEFAULT_SETTINGS.dictateEnabled,
     dictateFilter: DEFAULT_SETTINGS.dictateFilter,
     cowBareLookup: DEFAULT_SETTINGS.cowBareLookup,
+    autoScroll: DEFAULT_SETTINGS.autoScroll,
+    scrollSpeed: DEFAULT_SETTINGS.scrollSpeed,
   }
 }
 
@@ -91,6 +114,8 @@ function freshState(): AppState {
     pageSize: 6,
     cowDb: null,
     history: null,
+    doc: null,
+    scroll: null,
   }
 }
 
@@ -99,6 +124,15 @@ let session: TypedMiniappSession<Channels> | null = null
 let stateReady: Promise<void> = Promise.resolve()
 /** v1.1.0 — cow history DB loaded from phone storage (null until the user loads a file). */
 let cowDb: CowDb | null = null
+
+// v1.2.0 — auto-scroll state: top row of the current window + end-of-content hold.
+let scrollRow = 0
+let scrollHold = false
+let scrollTimer: ReturnType<typeof setTimeout> | null = null
+/** The host's main-view display token of our last accepted frame (used by scroll ticks). */
+let displayToken: string | undefined
+/** Timer ticks stop while another app owns the display; a normal render takes it back. */
+let scrollPausedByBlock = false
 
 // Layout (raw device px). Even Realities G2 = 576 x 288.
 let canvasW = 576
@@ -126,11 +160,22 @@ function newId(prefix = ""): string {
 }
 
 function cloneState(): AppState {
+  clampPage()
+  clampNotesPage()
   const snap = JSON.parse(JSON.stringify(state)) as AppState
   snap.pages = pageCount()
   snap.pageSize = checklistCap()
   snap.notesPages = notesPageCount()
+  snap.scroll = scrollSnapshot()
   return snap
+}
+
+/** v1.2.0 — what the glasses show now (header + visible rows) for the phone UI preview. */
+function scrollSnapshot(): ScrollState | null {
+  const view = buildGlassView()
+  if (!view) return null
+  const visible = view.rows.slice(view.info.row, view.info.row + view.viewport).map((r) => r.text)
+  return {kind: view.kind, header: view.header, ...view.info, visible}
 }
 
 // ---------------------------------------------------------------------------
@@ -276,10 +321,6 @@ function notesWindow(): DictationNote[] {
   return state.notes.slice(start, end)
 }
 
-function charEm(ch: string): number {
-  return ch.charCodeAt(0) < 0x80 ? 0.55 : 1
-}
-
 /** Short glasses-header badge for the dictation filter (fits the 16em header budget). */
 function dictateBadge(): string {
   if (!state.settings.dictateEnabled) return "🎙꺼짐"
@@ -288,23 +329,222 @@ function dictateBadge(): string {
   return "🎙대기"
 }
 
-function emWidth(text: string): number {
-  let em = 0
-  for (const ch of text) em += charEm(ch)
-  return em
+/** Keep one logical line on one glasses row: shorten with … past LINE_MAX_UNITS. */
+function fitLine(text: string): string {
+  return fitWidth(text, LINE_MAX_UNITS)
 }
 
-/** Keep one logical line on one glasses row: shorten with … past LINE_MAX_EM. */
-function fitLine(text: string): string {
-  let em = 0
+/** v1.2.0 — shorten `text` with … when it exceeds `maxUnits` (한글 2 · ASCII 1 유닛). */
+function fitWidth(text: string, maxUnits: number): string {
+  let w = 0
   let out = ""
   for (const ch of text) {
-    const w = charEm(ch)
-    if (em + w > LINE_MAX_EM - 1) return `${out}…`
-    em += w
+    const cw = charWidth(ch)
+    if (w + cw > maxUnits - 2) return `${out}…`
+    w += cw
     out += ch
   }
   return out
+}
+
+/** Append the `[2/5]` progress indicator inside the LINE_MAX_UNITS row budget. */
+function headerWithIndicator(base: string, indicator: string): string {
+  if (!indicator) return fitLine(base)
+  const suffix = ` ${indicator}`
+  const room = LINE_MAX_UNITS - textWidth(suffix)
+  return `${fitWidth(base, room)}${suffix}`
+}
+
+// ---------------------------------------------------------------------------
+// v1.2.0 — glasses view: wrapped rows + sliding window (auto-scroll)
+// ---------------------------------------------------------------------------
+
+interface ViewRow {
+  text: string
+  /** Checklist item index this row belongs to (tap-to-check / visible order). */
+  item?: number
+}
+
+interface GlassView {
+  kind: "board" | "history" | "doc"
+  header: string
+  rows: ViewRow[]
+  viewport: number
+  info: ScrollInfo
+}
+
+/** Body rows visible at once: 4 on the G2 (header 1 + 4 = 5 rows total). */
+function scrollViewport(): number {
+  return Math.max(1, Math.min(SCROLL_VIEW_ROWS, pageSize))
+}
+
+function buildBoardRows(): ViewRow[] {
+  const rows: ViewRow[] = []
+  const hasItems = state.items.length > 0
+  const hasNotes = state.notes.length > 0
+  if (hasItems) {
+    const start = state.page * checklistCap()
+    const items = checklistWindow()
+    for (let k = 0; k < items.length; k++) {
+      const item = items[k] as ChecklistItem
+      for (const text of wrapText(`${item.done ? "✓" : "□"} ${item.text}`, LINE_MAX_UNITS)) {
+        rows.push({text, item: start + k})
+      }
+    }
+  }
+  if (hasNotes) {
+    const prefix = hasItems ? "✎ " : ""
+    for (const note of notesWindow()) {
+      for (const text of wrapText(`${prefix}${note.text}`, LINE_MAX_UNITS)) rows.push({text})
+    }
+  }
+  return rows
+}
+
+/** Board header (`✓완료/전체 · ✎메모수 · 🎙대기` + `[2/5]` when scrolling). */
+function buildBoardHeader(info: ScrollInfo): string {
+  const hasItems = state.items.length > 0
+  const indicator = scrollIndicator(info)
+  const indSuffix = indicator ? ` ${indicator}` : ""
+  const mic = ` · ${dictateBadge()}`
+  const nPages = notesPageCount()
+  let header: string
+  if (!hasItems) {
+    header = `✎ ${state.notes.length}`
+    if (nPages > 1) {
+      const suffix = ` · ${state.notesPage + 1}/${nPages}`
+      if (textWidth(header + suffix + indSuffix + mic) <= HEADER_MAX_UNITS) header += suffix
+    }
+  } else {
+    let done = 0
+    for (const it of state.items) if (it.done) done += 1
+    const title = state.title.trim()
+    const counts = `✓ ${done}/${state.items.length} · ✎ ${state.notes.length}`
+    const withTitle = title ? `${title} · ${counts}` : counts
+    header = title && textWidth(withTitle + indSuffix + mic) <= HEADER_MAX_UNITS ? withTitle : counts
+    if (nPages > 1) {
+      const suffix = ` · ✎${state.notesPage + 1}/${nPages}`
+      if (textWidth(header + suffix + indSuffix + mic) <= HEADER_MAX_UNITS) header += suffix
+    }
+  }
+  if (indicator && textWidth(header + indSuffix + mic) <= LINE_MAX_UNITS) header += indSuffix
+  // While scrolling the `[w/n]` indicator is part of the row; the mic badge still goes in when it fits.
+  if (textWidth(header + mic) <= (indicator ? LINE_MAX_UNITS : HEADER_MAX_UNITS)) header += mic
+  return fitLine(header)
+}
+
+/**
+ * Build the current glasses view (pure):
+ *  - doc overlay (📄 긴 글 / 피클 답변) → wrapped text
+ *  - history overlay (🐂 개체 이력) → wrapped history lines
+ *  - board → checklist page + newest notes window, every long line wrapped
+ * Rows taller than the viewport are scrolled by the auto-scroll timer.
+ */
+function buildGlassView(): GlassView | null {
+  clampPage()
+  clampNotesPage()
+  const viewport = scrollViewport()
+
+  if (state.doc && state.visible) {
+    const rows: ViewRow[] = wrapText(state.doc.text, LINE_MAX_UNITS).map((text) => ({text}))
+    const info = scrollInfoFor(rows.length, viewport, scrollRow)
+    const base = `📄 ${state.doc.title || "긴 글"}`
+    return {kind: "doc", header: headerWithIndicator(base, scrollIndicator(info)), rows, viewport, info}
+  }
+
+  if (state.history && state.visible) {
+    const rows: ViewRow[] = wrapText(state.history.lines.join("\n"), LINE_MAX_UNITS).map((text) => ({text}))
+    const info = scrollInfoFor(rows.length, viewport, scrollRow)
+    const h = state.history
+    const base = `🐂 ${h.n}${h.farm ? ` · ${h.farm}` : ""} · 이력`
+    return {kind: "history", header: headerWithIndicator(base, scrollIndicator(info)), rows, viewport, info}
+  }
+
+  const hasItems = state.items.length > 0
+  const hasNotes = state.notes.length > 0
+  if (!state.visible || (!hasItems && !hasNotes)) return null
+  const rows = buildBoardRows()
+  const info = scrollInfoFor(rows.length, viewport, scrollRow)
+  return {kind: "board", header: buildBoardHeader(info), rows, viewport, info}
+}
+
+/** Reset the scroll window to the top (new list, page change, new overlay). */
+function resetScroll(): void {
+  scrollRow = 0
+  scrollHold = false
+}
+
+/** Show the newest rows (last window) — used when a new dictated line arrives. */
+function snapScrollToBottom(): void {
+  const view = buildGlassView()
+  scrollRow = view ? scrollMaxRow(view.rows.length, view.viewport) : 0
+  scrollHold = false
+}
+
+/** Is the current glasses content taller than one screen? */
+function currentOverflow(): boolean {
+  const view = buildGlassView()
+  return !!view && view.info.overflow
+}
+
+function cancelScrollTimer(): void {
+  if (scrollTimer) {
+    clearTimeout(scrollTimer)
+    scrollTimer = null
+  }
+}
+
+/** (Re)arm the auto-scroll timer: only while autoScroll is on and the content overflows. */
+function armScrollTimer(): void {
+  cancelScrollTimer()
+  if (!session) return
+  if (scrollPausedByBlock) return
+  if (!state.settings.autoScroll) return
+  const view = buildGlassView()
+  if (!view || !view.info.overflow) return
+  const delay = SCROLL_INTERVAL_MS[state.settings.scrollSpeed] || SCROLL_INTERVAL_MS.normal
+  scrollTimer = setTimeout(() => {
+    scrollTimer = null
+    void onScrollTick()
+  }, delay)
+}
+
+/**
+ * One auto-scroll step: advance the window by one row; on the last window hold
+ * for one more interval, then loop back to the top.
+ */
+async function onScrollTick(): Promise<void> {
+  const view = buildGlassView()
+  if (!view || !view.info.overflow || !state.settings.autoScroll || scrollPausedByBlock) {
+    scrollHold = false
+    return
+  }
+  const maxRow = scrollMaxRow(view.rows.length, view.viewport)
+  if (scrollRow >= maxRow) {
+    if (!scrollHold) {
+      // Pause briefly on the last window before looping back to the top.
+      scrollHold = true
+      armScrollTimer()
+      return
+    }
+    scrollRow = 0
+    scrollHold = false
+  } else {
+    scrollRow += 1
+    scrollHold = false
+  }
+  await renderGlasses(true, {scrollTick: true})
+}
+
+/** Manual scroll step (phone buttons / "다음" voice) — wraps around at the end. */
+function stepScroll(delta: number): boolean {
+  const view = buildGlassView()
+  if (!view || !view.info.overflow) return false
+  const maxRow = scrollMaxRow(view.rows.length, view.viewport)
+  const next = scrollRow + delta
+  scrollRow = next > maxRow ? 0 : next < 0 ? maxRow : next
+  scrollHold = false
+  return true
 }
 
 function scheduleRetry(): void {
@@ -325,54 +565,29 @@ function cancelScheduledRetry(): void {
 }
 
 /**
- * Draw the unified board as ONE text element (id "board"): a header line
- * (`✓완료/전체 · ✎메모수`) and up to `pageSize` body lines:
- *   - checklist + dictation: checklist page (≤3) + newest dictation (≤3)
- *   - checklist only: checklist page (≤6)
- *   - dictation only: newest dictated lines (≤6, auto-scroll)
+ * Draw the current glasses view as ONE text element (id "board"): a fixed
+ * header line plus up to 4 body rows of the current scroll window. Every
+ * logical line is word-wrapped to LINE_MAX_UNITS (54 units); when the wrapped rows are taller
+ * than the window, the auto-scroll timer slides the window down one row at a
+ * time and the header shows `[window/windows]`.
  * Splitting the board into many positioned elements can hit the host's
  * element budget; a single text wall in one box stays pinned (no durationMs).
  */
-async function renderGlasses(notifyUi = true): Promise<void> {
+async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {}): Promise<void> {
   const s = session
   if (!s) return
 
   updateLayout(s)
+  const scrollTick = opts.scrollTick === true
+  // A normal (non-timer) render takes the display back if another app had it.
+  if (!scrollTick) scrollPausedByBlock = false
 
-  // v1.1.0 — 개체 이력 보기 화면: 체크리스트/받아쓰기 보드 대신 이력 오버레이를 고정 표시.
-  if (state.history && state.visible) {
-    const hLines = state.history.lines.map(fitLine)
-    const hMax = Math.max(1, hLines.length)
-    const historyBoard: RenderElement = {
-      type: "text",
-      id: BOARD_ID,
-      box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
-      text: hLines.join("\n"),
-      style: {breakMode: "word", overflow: "ellipsis", maxLines: hMax},
-    }
-    try {
-      const result = await s.display.render([historyBoard])
-      recordDisplayResult(result, false)
-      if (result.status === "blocked") scheduleRetry()
-      else {
-        retryCount = 0
-        cancelScheduledRetry()
-      }
-    } catch (err) {
-      console.warn("[pickle-g2] display.render(history) failed", err)
-      recordDisplayResult(null, false, err)
-      scheduleRetry()
-    }
-    if (notifyUi) pushState()
-    return
-  }
-
-  const hasItems = state.items.length > 0
-  const hasNotes = state.notes.length > 0
-  if (!state.visible || (!hasItems && !hasNotes)) {
+  const view = buildGlassView()
+  if (!view) {
     try {
       const result = await s.display.render([])
       recordDisplayResult(result, true)
+      displayToken = result.displayToken
       if (result.status === "blocked") scheduleRetry()
       else {
         retryCount = 0
@@ -383,77 +598,61 @@ async function renderGlasses(notifyUi = true): Promise<void> {
       recordDisplayResult(null, true, err)
       scheduleRetry()
     }
+    cancelScrollTimer()
     if (notifyUi) pushState()
     return
   }
 
-  clampPage()
-  clampNotesPage()
-  const nPages = notesPageCount()
-  let done = 0
-  for (const it of state.items) if (it.done) done += 1
-
-  const title = state.title.trim()
-  // Header (`✓완료/전체 · ✎메모수 · 🎙대기/자동/전체/꺼짐`) stays short enough to
-  // fit one row: the title and the notes-page suffix are only prefixed/appended
-  // when they fit together with the mic badge on the same line.
-  const HEADER_EM = 16
-  const mic = ` · ${dictateBadge()}`
-  let header: string
-  if (!hasItems) {
-    header = `✎ ${state.notes.length}`
-    if (nPages > 1) {
-      const suffix = ` · ${state.notesPage + 1}/${nPages}`
-      if (emWidth(header + suffix + mic) <= HEADER_EM) header += suffix
-    }
-    if (emWidth(header + mic) <= HEADER_EM) header += mic
-  } else {
-    const counts = `✓ ${done}/${state.items.length} · ✎ ${state.notes.length}`
-    const withTitle = title ? `${title} · ${counts}` : counts
-    header = title && emWidth(withTitle + mic) <= HEADER_EM ? withTitle : counts
-    if (nPages > 1) {
-      const suffix = ` · ✎${state.notesPage + 1}/${nPages}`
-      if (emWidth(header + suffix + mic) <= HEADER_EM) header += suffix
-    }
-    if (emWidth(header + mic) <= HEADER_EM) header += mic
-  }
-
-  const lines: string[] = [fitLine(header)]
-  if (hasItems && hasNotes) {
-    for (const item of checklistWindow()) lines.push(fitLine(`${item.done ? "✓" : "□"} ${item.text}`))
-    for (const note of notesWindow()) lines.push(fitLine(`✎ ${note.text}`))
-  } else if (hasItems) {
-    for (const item of checklistWindow()) lines.push(fitLine(`${item.done ? "✓" : "□"} ${item.text}`))
-  } else {
-    for (const note of notesWindow()) lines.push(fitLine(note.text))
-  }
-  const maxLines = pageSize + 1
-  if (lines.length > maxLines) lines.length = maxLines
+  scrollRow = view.info.row
+  const visible = view.rows.slice(view.info.row, view.info.row + view.viewport).map((r) => r.text)
+  const lines: string[] = [view.header, ...visible]
+  const maxLines = lines.length
 
   const board: RenderElement = {
     type: "text",
     id: BOARD_ID,
-    box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
+    box: {x: 4, y: 6, w: canvasW - 8, h: canvasH - 12},
     text: lines.join("\n"),
     style: {breakMode: "word", overflow: "ellipsis", maxLines},
   }
 
+  // Timer ticks update only while our frame is still the current one; on hosts
+  // that return a display token a stale tick is blocked instead of taking the
+  // display back from another app.
+  const withToken = scrollTick && !!displayToken
   try {
-    const result = await s.display.render([board])
+    const result = withToken ? await s.display.render([board], {ifDisplayToken: displayToken}) : await s.display.render([board])
     recordDisplayResult(result, false)
     if (result.status === "blocked") {
+      if (withToken) {
+        // Another app owns the display now — stop ticking until a normal render.
+        displayToken = undefined
+        scrollPausedByBlock = true
+        cancelScrollTimer()
+        if (notifyUi) pushState()
+        return
+      }
       // Another miniapp owns the display right now — try again shortly.
       scheduleRetry()
     } else {
       retryCount = 0
       cancelScheduledRetry()
+      displayToken = result.displayToken
     }
   } catch (err) {
     console.warn("[pickle-g2] display.render failed", err)
     recordDisplayResult(null, false, err)
+    if (withToken) {
+      displayToken = undefined
+      scrollPausedByBlock = true
+      cancelScrollTimer()
+      if (notifyUi) pushState()
+      return
+    }
     scheduleRetry()
   }
   if (notifyUi) pushState()
+  armScrollTimer()
 }
 
 // ---------------------------------------------------------------------------
@@ -465,9 +664,11 @@ async function persist(): Promise<void> {
   if (!s) return
   state.updatedAt = Date.now()
   try {
-    // 이력 오버레이·DB 오류는 화면용 임시 값 — 저장하지 않는다.
+    // 이력·긴 글 오버레이·스크롤·DB 오류는 화면용 임시 값 — 저장하지 않는다.
     const save: AppState = {...state}
     delete save.history
+    delete save.doc
+    delete save.scroll
     delete save.cowDbError
     await s.storage.set(STORAGE_KEY, JSON.stringify(save))
   } catch (err) {
@@ -521,6 +722,8 @@ function sanitizeSettings(value: unknown): Settings {
     dictateEnabled: typeof v.dictateEnabled === "boolean" ? v.dictateEnabled : DEFAULT_SETTINGS.dictateEnabled,
     dictateFilter: filter,
     cowBareLookup: typeof v.cowBareLookup === "boolean" ? v.cowBareLookup : DEFAULT_SETTINGS.cowBareLookup,
+    autoScroll: typeof v.autoScroll === "boolean" ? v.autoScroll : DEFAULT_SETTINGS.autoScroll,
+    scrollSpeed: normalizeScrollSpeed(v.scrollSpeed),
   }
 }
 
@@ -597,6 +800,8 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       pages: 1,
       pageSize,
+      doc: null,
+      scroll: null,
     }
     clampPage()
     clampNotesPage()
@@ -655,6 +860,10 @@ function setItemsFromParsed(
   state.page = 0
   state.visible = true
   state.lastChecked = null
+  // v1.2.0: a freshly pushed list/notification takes the screen back from a doc/history overlay.
+  state.doc = null
+  state.history = null
+  resetScroll()
   retryCount = 0
 }
 
@@ -675,6 +884,7 @@ function stepPages(direction: "next" | "prev"): {changed: boolean; label: string
     const prev = state.page
     state.page = direction === "next" ? (state.page + 1) % pages : (state.page - 1 + pages) % pages
     if (state.page !== prev) {
+      resetScroll()
       return {changed: true, label: `${direction === "next" ? "다음" : "이전"} 페이지 ${state.page + 1}/${pages}`}
     }
   }
@@ -684,6 +894,7 @@ function stepPages(direction: "next" | "prev"): {changed: boolean; label: string
     if (direction === "next" && state.notesPage < nPages - 1) state.notesPage += 1
     else if (direction === "prev" && state.notesPage > 0) state.notesPage -= 1
     if (state.notesPage !== prev) {
+      resetScroll()
       return {changed: true, label: `받아쓰기 ${state.notesPage + 1}/${nPages}쪽`}
     }
   }
@@ -698,12 +909,28 @@ function prevPage(): void {
   if (stepPages("prev").changed) void sync()
 }
 
+/**
+ * v1.2.0 — single tap checks the first unchecked item visible in the current
+ * scroll window; when every visible item is done (or none is on screen) it
+ * falls back to the first unchecked item on this checklist page.
+ */
 function checkNextOnPage(): void {
   if (!state.visible || state.items.length === 0) return
+  const order: number[] = []
+  const view = buildGlassView()
+  if (view && view.kind === "board") {
+    const visible = view.rows.slice(view.info.row, view.info.row + view.viewport)
+    for (const r of visible) {
+      if (typeof r.item === "number" && order.indexOf(r.item) === -1) order.push(r.item)
+    }
+  }
   const {start, end} = pageRange()
   for (let i = start; i < end; i++) {
-    const it = state.items[i] as ChecklistItem
-    if (!it.done) {
+    if (order.indexOf(i) === -1) order.push(i)
+  }
+  for (const idx of order) {
+    const it = state.items[idx] as ChecklistItem | undefined
+    if (it && !it.done) {
       it.done = true
       state.lastChecked = {id: it.id, at: Date.now()}
       void sync()
@@ -741,6 +968,7 @@ function appendNote(text: string): DictationNote | null {
   if (state.notes.length > MAX_NOTES) state.notes = state.notes.slice(state.notes.length - MAX_NOTES)
   // Auto-scroll: every new line snaps the glasses back to the newest window.
   state.notesPage = 0
+  if (!state.doc && !state.history) snapScrollToBottom()
   return note
 }
 
@@ -777,7 +1005,7 @@ async function flashClearedBoard(): Promise<void> {
   const banner: RenderElement = {
     type: "text",
     id: BOARD_ID,
-    box: {x: 8, y: 6, w: canvasW - 16, h: canvasH - 12},
+    box: {x: 4, y: 6, w: canvasW - 8, h: canvasH - 12},
     text: "✓ 화면 비움 · 새로 시작",
     style: {breakMode: "word", overflow: "ellipsis", maxLines: 1},
   }
@@ -785,6 +1013,7 @@ async function flashClearedBoard(): Promise<void> {
     const result = await s.display.render([banner], {durationMs: 2000})
     // The board state is now empty → record as cleared (the banner auto-clears).
     recordDisplayResult(result, true)
+    displayToken = result.displayToken
     if (result.status === "blocked") scheduleRetry()
   } catch (err) {
     console.warn("[pickle-g2] display.render(cleared banner) failed", err)
@@ -798,6 +1027,7 @@ function deleteLastNote(): boolean {
   const removed = state.notes.pop()
   if (!removed) return false
   clampNotesPage()
+  if (!state.doc && !state.history) snapScrollToBottom()
   state.lastVoice = `방금 받아쓰기 삭제: ${shortLabel(removed.text)}`
   void sync()
   return true
@@ -852,8 +1082,10 @@ async function showCowHistory(number: string, farm?: string | null): Promise<voi
     state.lastVoice = total === 0 ? `이력: ${n} 등록된 개체 없음` : `이력: ${n} · ${total}건`
   }
   state.history = view
+  state.doc = null
   state.visible = true
   retryCount = 0
+  resetScroll()
   await sync()
 }
 
@@ -861,7 +1093,65 @@ function closeCowHistory(): void {
   if (!state.history) return
   state.history = null
   state.lastVoice = "이력 닫기 · 보드 복귀"
+  resetScroll()
   void sync()
+}
+
+// ---------------------------------------------------------------------------
+// v1.2.0 — 📄 긴 글 / 피클 답변 overlay + scroll controls
+// ---------------------------------------------------------------------------
+
+const DOC_MAX_CHARS = 8000
+
+/** Pin long text (a Pickle answer, memo…) on the glasses; wraps + auto-scrolls. */
+async function showDoc(text: string, title?: string): Promise<void> {
+  const body = (text || "").replace(/\r\n?/g, "\n").trim().slice(0, DOC_MAX_CHARS)
+  if (!body) return
+  const doc: DocView = {title: (title || "").trim().slice(0, 40), text: body, at: Date.now()}
+  state.doc = doc
+  state.history = null
+  state.visible = true
+  retryCount = 0
+  resetScroll()
+  await sync()
+}
+
+function closeDoc(): void {
+  if (!state.doc) return
+  state.doc = null
+  state.lastVoice = "긴 글 닫기 · 보드 복귀"
+  resetScroll()
+  void sync()
+}
+
+/** Voice scroll controls: 스크롤 멈춰/켜 · 다음 · 다시 처음 (works on any overlay). */
+async function handleScrollCommand(cmd: "scrollOff" | "scrollOn" | "scrollNext" | "scrollTop"): Promise<void> {
+  if (cmd === "scrollOff" || cmd === "scrollOn") {
+    const on = cmd === "scrollOn"
+    state.settings.autoScroll = on
+    scrollHold = false
+    state.lastVoice = on
+      ? `자동 스크롤 켜짐 (${SCROLL_SPEED_LABEL[state.settings.scrollSpeed]})`
+      : '자동 스크롤 멈춤 — "다음"으로 한 줄씩'
+    await sync()
+    return
+  }
+  const view = buildGlassView()
+  if (!view || !view.info.overflow) {
+    state.lastVoice = "스크롤할 내용 없음"
+    await sync(false)
+    return
+  }
+  const windows = view.info.windows
+  if (cmd === "scrollTop") {
+    scrollRow = 0
+    scrollHold = false
+    state.lastVoice = `처음 [1/${windows}]`
+  } else {
+    stepScroll(1)
+    state.lastVoice = `스크롤 [${scrollRow + 1}/${windows}]`
+  }
+  await sync()
 }
 
 /**
@@ -876,6 +1166,22 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   const spoken = (data.text || "").trim()
   if (!spoken) return
   const s = session
+
+  // ── 0a) v1.2.0 — 스크롤 제어는 어떤 화면(긴 글·이력·보드)에서도 먼저 동작 ──
+  const scrollCmd = matchDictationCommand(spoken)
+  if (isScrollCommand(scrollCmd)) {
+    await handleScrollCommand(scrollCmd)
+    return
+  }
+
+  // ── 0b) v1.2.0 — 📄 긴 글 화면: "닫아/목록/체크리스트/복귀"로 닫기 ──────────
+  if (state.doc && isHistoryClose(spoken)) {
+    state.doc = null
+    state.lastVoice = "긴 글 닫기 · 보드 복귀"
+    resetScroll()
+    await sync()
+    return
+  }
 
   // ── 0) v1.1.0 — 이력 보기 화면이 떠 있을 때 ───────────────────────
   if (state.history) {
@@ -962,6 +1268,9 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     state.sourceId = null
     state.page = 0
     state.lastChecked = null
+    state.doc = null
+    state.history = null
+    resetScroll()
     state.lastVoice = "새로 시작 (화면 비움)"
     await persist()
     pushState()
@@ -1249,6 +1558,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     const pages = pageCount()
     const p = typeof page === "number" && !Number.isNaN(page) ? Math.floor(page) : 0
     state.page = Math.min(Math.max(p, 0), pages - 1)
+    resetScroll()
     return sync()
   })
 
@@ -1266,6 +1576,8 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     state.sourceId = null
     state.page = 0
     state.lastChecked = null
+    if (state.history) state.history = null
+    resetScroll()
     return sync()
   })
 
@@ -1321,6 +1633,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     await stateReady
     state.notes = []
     state.notesPage = 0
+    resetScroll()
     return sync()
   })
 
@@ -1329,6 +1642,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     const pages = notesPageCount()
     const p = typeof page === "number" && !Number.isNaN(page) ? Math.floor(page) : 0
     state.notesPage = Math.min(Math.max(p, 0), pages - 1)
+    resetScroll()
     return sync()
   })
 
@@ -1420,8 +1734,33 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     if (state.history) {
       state.history = null
       state.lastVoice = "이력 닫기 · 보드 복귀"
+      resetScroll()
     }
     return sync()
+  })
+
+  // ── v1.2.0 긴 글 / 피클 답변 · 스크롤 ─────────────────────────────
+  s.ui.handle("showDoc", async ({text, title}) => {
+    await stateReady
+    await showDoc(text || "", title || "")
+    return cloneState()
+  })
+
+  s.ui.handle("closeDoc", async () => {
+    await stateReady
+    if (state.doc) {
+      state.doc = null
+      state.lastVoice = "긴 글 닫기 · 보드 복귀"
+      resetScroll()
+    }
+    return sync()
+  })
+
+  s.ui.handle("scrollStep", async ({delta}) => {
+    await stateReady
+    const d = typeof delta === "number" && Number.isFinite(delta) ? Math.trunc(delta) : 1
+    if (stepScroll(d || 1)) return sync()
+    return cloneState()
   })
 }
 
@@ -1433,6 +1772,12 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
 export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<void> {
   session = s
   updateLayout(s)
+  cancelScrollTimer()
+  cancelScheduledRetry()
+  scrollRow = 0
+  scrollHold = false
+  scrollPausedByBlock = false
+  displayToken = undefined
 
   // Register UI handlers before any await, as the SDK advises.
   registerUi(s)
@@ -1440,6 +1785,12 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // Glasses input: touch gestures and (optional) button (unified board).
   s.input.onTouch((touch) => {
     const kind = touch && typeof touch.kind === "string" ? touch.kind : ""
+    // v1.2.0 — 긴 글 보기 화면에서는 한 번 탭 = 닫고 보드 복귀.
+    if (state.doc) {
+      if (kind === "single_tap") closeDoc()
+      else if (kind === "long_press") toggleVisible()
+      return
+    }
     // v1.1.0 — 이력 보기 화면에서는 한 번 탭 = 닫고 보드 복귀.
     if (state.history) {
       if (kind === "single_tap") closeCowHistory()
@@ -1452,15 +1803,17 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
     else if (kind === "double_tap") undoLastCheck()
     else if (kind === "long_press") toggleVisible()
     else if (kind === "triple_tap") {
-      const changed = state.page !== 0 || state.notesPage !== 0
+      const changed = state.page !== 0 || state.notesPage !== 0 || scrollRow !== 0
       state.page = 0
       state.notesPage = 0
+      resetScroll()
       if (changed) void sync()
     }
   })
 
   s.input.onButtonPress((press) => {
     if (press && press.pressType === "long") toggleVisible()
+    else if (state.doc) closeDoc()
     else if (state.history) closeCowHistory()
     else nextPage()
   })
@@ -1501,4 +1854,15 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
 /** Test hook: the current state snapshot (same shape the UI receives). */
 export function getStateForTest(): AppState {
   return cloneState()
+}
+
+/** Test hook (v1.2.0): run one auto-scroll step without waiting for the timer. */
+export async function scrollTickForTest(): Promise<void> {
+  await onScrollTick()
+}
+
+/** Test hook: stop every pending timer (scroll / retry) so the process can exit. */
+export function stopTimersForTest(): void {
+  cancelScrollTimer()
+  cancelScheduledRetry()
 }

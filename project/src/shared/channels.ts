@@ -5,8 +5,9 @@
 
 import type {Rpc} from "@mentra/miniapp/ui"
 import type {CowDb, CowRecord} from "./cowdb"
+import type {ScrollInfo, ScrollSpeed} from "./scroll"
 
-export type {CowDb, CowRecord}
+export type {CowDb, CowRecord, ScrollInfo, ScrollSpeed}
 
 export interface ChecklistItem {
   id: string
@@ -57,6 +58,27 @@ export interface Settings {
   dictateFilter: DictateFilter
   /** v1.1.0: with a cow DB loaded, a bare 4-digit number not on the checklist opens its history. */
   cowBareLookup: boolean
+  /** v1.2.0: auto-scroll wrapped content taller than one glasses screen (default on). */
+  autoScroll: boolean
+  /** v1.2.0: scroll speed — slow 4s / normal 2.5s / fast 1.5s per row. */
+  scrollSpeed: ScrollSpeed
+}
+
+/** v1.2.0 — long text / Pickle answer pinned on the glasses (transient overlay). */
+export interface DocView {
+  title: string
+  text: string
+  at: number
+}
+
+/** v1.2.0 — what the glasses show right now (for the phone preview + paging). */
+export interface ScrollState extends ScrollInfo {
+  /** Rows visible in the current window (header excluded). */
+  visible: string[]
+  /** Which overlay is on the glasses: checklist board, cow history, or a long doc. */
+  kind: "board" | "history" | "doc"
+  /** Fixed header line shown above the window. */
+  header: string
 }
 
 /** v1.1.0 — loaded cow history DB summary (the DB itself lives in session.storage). */
@@ -134,6 +156,10 @@ export interface AppState {
   cowDbError?: string
   /** v1.1.0 — cow history overlay shown on the glasses (null = normal board). */
   history?: HistoryView | null
+  /** v1.2.0 — 📄 긴 글 / 피클 답변 overlay shown on the glasses (null = none). */
+  doc?: DocView | null
+  /** v1.2.0 — current glasses scroll window (computed, not persisted). */
+  scroll?: ScrollState | null
 }
 
 export interface Channels {
@@ -173,6 +199,14 @@ export interface Channels {
   lookupCow: Rpc<{query: string}, AppState>
   /** Close the history overlay and return to the checklist/dictation board. */
   closeHistory: Rpc<Record<string, never>, AppState>
+
+  // v1.2.0 — 긴 글 / 자동 스크롤
+  /** Pin long text (a Pickle answer, memo…) on the glasses — wraps + auto-scrolls. */
+  showDoc: Rpc<{text: string; title?: string}, AppState>
+  /** Close the long-doc overlay and return to the checklist board. */
+  closeDoc: Rpc<Record<string, never>, AppState>
+  /** Manually scroll the current glasses view by `delta` rows (+1 next / -1 previous). */
+  scrollStep: Rpc<{delta: number}, AppState>
 }
 
 declare global {
