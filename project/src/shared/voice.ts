@@ -238,7 +238,25 @@ const DELETE_LAST_PHRASES = ["방금삭제", "마지막삭제", "방금지워", 
 
 // v1.0.6 — end-of-visit controls: send the dictated notes to Pickle, or start over.
 const SHARE_PHRASES = ["피클로보내", "피클보내", "메모보내", "기록보내", "공유해", "저장하고보내"]
-const CLEAR_BOARD_PHRASES = ["새로시작", "전체삭제", "모두지워", "다지워", "화면비워", "메모비워", "초기화"]
+const CLEAR_BOARD_PHRASES = [
+  "새로시작",
+  "전체삭제",
+  "모두지워",
+  "다지워",
+  "다지우",
+  "모두지우",
+  "전부지워",
+  "전부지우",
+  "전부삭제",
+  "모두삭제",
+  "다삭제",
+  "전체지워",
+  "화면비워",
+  "메모비워",
+  "다비워",
+  "모두비워",
+  "초기화",
+]
 
 // v1.2.0 — 자동 스크롤 제어 ("스크롤 멈춰" / "스크롤 켜" / "다음" / "다시 처음").
 const SCROLL_OFF_PHRASES = ["스크롤멈춰", "스크롤멈춤", "스크롤꺼", "스크롤정지", "스크롤중지", "자동스크롤꺼", "자동스크롤멈춰", "스크롤하지마"]
@@ -360,28 +378,59 @@ export function normalizeDictation(raw: string): string {
 /** Wake words that start an intentional dictation line in "trigger" mode. */
 export const WAKE_WORDS = ["기록", "메모", "피클"]
 
-/** Farm / livestock words that mark real field speech in "smart" mode. */
+/**
+ * v1.4.0 — Farm / breeding / treatment words that mark purposeful field
+ * speech in "smart" mode (상태·감정·처치·수정·KPN 등 업무 맥락).
+ * Any single one of these is enough — e.g. "9104 임신", "수정 있었어".
+ */
 export const SMART_KEYWORDS = [
+  // 상태·번식·감정
   "임신",
   "공태",
+  "수태",
+  "불임",
   "무발정",
-  "피지",
+  "발정",
   "재감정",
-  "수정",
+  "감정",
+  "낭종",
+  "난소",
+  "배란",
+  "황체",
+  "난포",
   "유산",
   "분만",
+  "난산",
+  "후산",
+  "케톤",
+  "특이사항",
+  // 처치·수정
+  "수정",
   "치료",
   "주사",
-  "난포",
-  "황체",
+  "처치",
+  "투약",
+  "소독",
+  "봉합",
+  "제왕절개",
+  "동결",
+  "해동",
+  "정액",
   "sf",
   "f",
+  "kpn",
 ]
 
 /** STT often hears the Latin letters at the end of a line as Korean syllable names. */
 const KEYWORD_ALIASES: Record<string, string[]> = {
   sf: ["에스에프"],
   f: ["에프"],
+  kpn: ["케이피엔", "케이피앤"],
+}
+
+/** Korean wake words / digits are compared without spaces ("케이 피 엔" → "케이피엔"). */
+function compactKo(s: string): string {
+  return (s || "").replace(/\s+/g, "")
 }
 
 /** 3–4 digit cow numbers inside an already-normalized utterance. */
@@ -389,11 +438,84 @@ export function dictationNumbers(normalized: string): string[] {
   const out: string[] = []
   const re = /\d+/g
   let m: RegExpExecArray | null
-  while ((m = re.exec(normalized || ""))) {
+  const text = normalized || ""
+  while ((m = re.exec(text))) {
     const n = m[0]
-    if (n.length >= 3 && n.length <= 4 && out.indexOf(n) === -1) out.push(n)
+    if (n.length < 3 || n.length > 4) continue
+    if (out.indexOf(n) !== -1) continue
+    // v1.4.0 — 숫자에 바로 붙은 단위(400m · 60km · 3분 · 500원 · 10시 …)는 개체번호가 아니다.
+    const after = text.slice((m.index ?? 0) + n.length)
+    if (isMeasurementSuffix(after)) continue
+    out.push(n)
   }
   return out
+}
+
+/**
+ * v1.4.0 — 측정 단위가 숫자 바로 뒤에 오는지 (400m, 60km, 3미터, 2분, 30초, 10시, 500원, 50%, 10마리…).
+ * 한글 단위 뒤에 다른 한글이 붙으면(예: "3745 시작") 단위가 아니라고 본다.
+ */
+function isMeasurementSuffix(after: string): boolean {
+  return /^\s*(?:(?:km|mm|cm|m)(?![a-z])|미터|킬로미터|킬로|시간|분|초|시|원|퍼센트|%|마리|두|년|월|일|개|명)(?![가-힣])/.test(after)
+}
+
+/**
+ * v1.4.0 — Navigation / driving alerts that leak into the phone mic.
+ * Any of these in smart mode (unless the utterance starts with a wake word)
+ * blocks the utterance as chatter, even when it contains 3-digit road numbers
+ * like "400m" / "300m".
+ */
+export const NAV_CHATTER_KEYWORDS = [
+  "시속",
+  "km",
+  "킬로미터",
+  "킬로",
+  "m앞",
+  "미터앞",
+  "과속",
+  "단속",
+  "방지턱",
+  "신호위반",
+  "고정형",
+  "이동식",
+  "우회전",
+  "좌회전",
+  "유턴",
+  "직진",
+  "하이패스",
+  "톨게이트",
+  "어린이보호",
+  "카메라",
+  "제한속도",
+  "안전운전",
+  "교차로",
+  "진출입",
+  "속도위반",
+  "단속구간",
+  "단속지점",
+  "과속방지턱",
+]
+
+/** Is the normalized utterance a navigation / road announcement? */
+export function isNavigationChatter(normalized: string): boolean {
+  const lower = (normalized || "").toLowerCase()
+  const compact = lower.replace(/\s+/g, "")
+  if (!compact) return false
+  for (const kw of NAV_CHATTER_KEYWORDS) {
+    if (compact.indexOf(kw) !== -1) return true
+  }
+  // "400 m 앞" · "300 미터 앞" · "300m 전방"
+  return /\d\s*(?:m|km|미터|킬로미터)\s*(?:앞|전방)/.test(lower)
+}
+
+/** Does the utterance start with an explicit wake word (기록·메모·피클)? */
+export function startsWithWakeWord(normalized: string): boolean {
+  const first = ((normalized || "").trim().split(/\s+/)[0] || "").toLowerCase()
+  if (!first) return false
+  for (const w of WAKE_WORDS) {
+    if (first.indexOf(w) === 0) return true
+  }
+  return false
 }
 
 /**
@@ -421,37 +543,182 @@ export function stripWakeWord(normalized: string): string | null {
   return null
 }
 
-/** "smart" mode: a 3–4 digit cow number or a farm keyword is in the utterance. */
+/**
+ * v1.4.0 — "smart" mode signal: does the utterance carry a clear purpose?
+ *
+ * Accepted (목적·업무 맥락):
+ *  - a farm/breeding/treatment keyword (SMART_KEYWORDS, incl. sf/f/KPN);
+ *  - two or more 3–4 digit numbers (소번호 + KPN, or several cow numbers).
+ * Rejected (목적 없는 잡담):
+ *  - a bare single number with no context ("0231", "2026년에 …") — use the
+ *    checklist check command or history lookup for a bare number instead;
+ *  - greetings, interjections and everyday talk ("응", "그래", "밥 먹었어",
+ *    "오늘 날씨 좋네").
+ *
+ * (A wake word at the start of the utterance is handled in filterDictation.)
+ */
 export function hasDictationSignal(normalized: string): boolean {
   const text = (normalized || "").trim()
   if (!text) return false
-  if (dictationNumbers(text).length > 0) return true
   const lower = text.toLowerCase()
   const toks = lower.split(/\s+/)
+  const compactLower = compactKo(lower)
   for (const kw of SMART_KEYWORDS) {
     if (/^[a-z]+$/.test(kw)) {
       if (toks.indexOf(kw) !== -1) return true
       const aliases = KEYWORD_ALIASES[kw]
-      if (aliases && aliases.some((a) => lower.indexOf(a) !== -1)) return true
+      if (aliases && aliases.some((a) => compactLower.indexOf(compactKo(a)) !== -1)) return true
     } else if (lower.indexOf(kw) !== -1) {
       return true
     }
   }
+  // 소번호 + KPN / 여러 소번호처럼 숫자가 둘 이상이면 업무 발화로 본다.
+  if (dictationNumbers(text).length >= 2) return true
   return false
+}
+
+/**
+ * v1.4.0 — 기록 명령어 (문장 앞·뒤·중간).
+ *
+ * "기록 3745 임신"(앞), "3745 임신 기록해줘"(뒤), "3745 기록 임신"(중간)
+ * 모두 명확한 기록 목적 명령으로 본다. 띄어쓰기를 뗀 토큰으로 비교해
+ * "기록 해줘" / "기록해줘" / "기록해 줘" 를 모두 잡는다.
+ */
+export const RECORD_COMMANDS: string[] = [
+  "기록",
+  "기록해",
+  "기록해줘",
+  "기록해줘요",
+  "기록해요",
+  "기록해라",
+  "기록해놔",
+  "기록해둬",
+  "기록해놓아",
+  "기록하자",
+  "기록할게",
+  "기록해주세요",
+  "기록해주라",
+  "기록해봐",
+  "기록좀",
+  "메모",
+  "메모해",
+  "메모해줘",
+  "메모해줘요",
+  "메모해요",
+  "메모해라",
+  "메모해놔",
+  "메모해둬",
+  "메모해놓아",
+  "메모하자",
+  "메모할게",
+  "메모해주세요",
+  "메모해주라",
+  "메모해봐",
+  "메모좀",
+  "저장",
+  "저장해",
+  "저장해줘",
+  "저장해줘요",
+  "저장해요",
+  "저장해라",
+  "저장해놔",
+  "저장해둬",
+  "저장해놓아",
+  "저장하자",
+  "저장할게",
+  "저장해주세요",
+  "저장해주라",
+  "저장해봐",
+  "저장좀",
+  "피클",
+  "피클해",
+  "피클해줘",
+  "피클해줘요",
+  "피클해요",
+  "피클해놔",
+  "피클해둬",
+  "피클하자",
+  "피클할게",
+]
+
+const RECORD_COMMAND_SET = new Set<string>(RECORD_COMMANDS)
+
+export interface RecordStrip {
+  text: string
+  found: boolean
+}
+
+/**
+ * v1.4.0 — remove record commands wherever they sit (앞·뒤·중간) from an
+ * already-normalized utterance and return the memo body.
+ *  - `found` tells whether a record command was spoken (even with no body left).
+ *  - `text` is "" when the utterance was only command words (본문이 비면 무시).
+ */
+export function stripRecordCommands(normalized: string): RecordStrip {
+  const source = (normalized || "").trim()
+  if (!source) return {text: "", found: false}
+  const tokens = source.split(/\s+/).filter(Boolean)
+  const out: string[] = []
+  let found = false
+  let i = 0
+  while (i < tokens.length) {
+    let matched = 0
+    let glued = ""
+    for (let k = Math.min(3, tokens.length - i); k >= 1; k -= 1) {
+      const joined = tokens.slice(i, i + k).join("")
+      if (RECORD_COMMAND_SET.has(joined)) {
+        matched = k
+        break
+      }
+      // "기록3745" — a record command glued to the following digits.
+      if (k === 1) {
+        for (const w of WAKE_WORDS) {
+          if (joined.indexOf(w) === 0 && /^\d/.test(joined.slice(w.length))) {
+            glued = joined.slice(w.length)
+            matched = -1
+            break
+          }
+        }
+        if (matched === -1) break
+      }
+    }
+    if (matched === -1) {
+      found = true
+      tokens[i] = glued
+      continue
+    }
+    if (matched > 0) {
+      found = true
+      i += matched
+      continue
+    }
+    out.push(tokens[i] as string)
+    i += 1
+  }
+  return {text: out.join(" ").trim(), found}
 }
 
 /**
  * Decide what one final utterance contributes to the dictation notes.
  * Returns the text to save, or null when the filter blocks it.
+ *   - 기록 명령어(앞·뒤·중간: 기록/메모/저장…)는 어느 필터에서도 명확한 명령 —
+ *     명령어만 지운 메모 본문을 저장하고, 본문이 비면 null.
  *   - trigger: only with a wake word; the wake word is stripped
- *   - smart: only with a cow number or farm keyword (text kept as heard)
- *   - all: every utterance
+ *   - smart (default): wake word/record command, or a clear purpose signal —
+ *     farm keyword or two+ numbers (소번호+KPN).
+ *   - all: every utterance (기록 명령어가 있으면 그 명령어만 지우고 저장)
  */
 export function filterDictation(spoken: string, filter: DictateFilter): string | null {
   const text = normalizeDictation(spoken)
   if (!text) return null
+  // v1.4.0 — 내비게이션/운전 안내(시속·km·과속·단속·우회전…)는 숫자가 있어도 잡담.
+  // 명시적 호출어(기록/메모/피클)로 시작한 발화만 예외.
+  if (filter === "smart" && !startsWithWakeWord(text) && isNavigationChatter(text)) return null
+  const stripped = stripRecordCommands(text)
+  if (stripped.found) return stripped.text || null
   if (filter === "all") return text
-  if (filter === "trigger") return stripWakeWord(text)
+  if (filter === "trigger") return null
+  // smart: purpose signals (farm keyword, 소번호+KPN처럼 숫자 2개 이상).
   return hasDictationSignal(text) ? text : null
 }
 

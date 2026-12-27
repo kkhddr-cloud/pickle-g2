@@ -127,8 +127,10 @@ export interface HistoryView {
 
 /**
  * v1.0.5 받아쓰기 신호 필터.
+ *  - "smart" (v1.4.0 default): 목적·업무 명령만 — 호출어(기록/메모/피클), 농가
+ *    업무 키워드(상태·감정·처치·수정·KPN 등), 소번호+KPN/여러 번호. 인사·잡담·
+ *    목적 없는 단독 숫자는 거른다.
  *  - "trigger": only after the wake word 기록 / 메모 / 피클 (chit-chat blocked)
- *  - "smart": only with a 3–4 digit cow number or a farm keyword
  *  - "all": every final utterance (v1.0.4 behaviour)
  */
 export type DictateFilter = "trigger" | "smart" | "all"
@@ -186,6 +188,8 @@ export interface AppState {
   scroll?: ScrollState | null
   /** v1.3.0 — voice mic subscription status + last received text/time (computed, not persisted). */
   voice?: VoiceDiagnostics | null
+  /** v1.4.0 — last utterance dropped by the dictation filter (transient; phone hint). */
+  voiceFiltered?: {text: string; at: number} | null
 }
 
 export interface Channels {

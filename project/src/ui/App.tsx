@@ -3,9 +3,9 @@ import type {AppState, DictateFilter, ScreenRows, ScrollSpeed, Settings} from ".
 import {SCREEN_ROWS_LABEL, SCREEN_ROWS_VALUES} from "../shared/scroll"
 
 const FILTER_OPTIONS: Array<{value: DictateFilter; label: string; example: string}> = [
-  {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "메모 9104 임신"'},
-  {value: "smart", label: "개체·축산 자동", example: '"3745 1624" / "9104 임신"'},
-  {value: "all", label: "전부", example: '"3745 1624" / "9104 임신" (무엇이든 받아씀)'},
+  {value: "smart", label: "목적·업무 명령만(자동)", example: '"3745 임신" / "3745 1624" / "3745 임신 기록해줘"'},
+  {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "9104 임신 기록해줘"'},
+  {value: "all", label: "🎙 전부 받아쓰기", example: '"오늘 날씨 좋네"도 그대로 저장'},
 ]
 
 const SPEED_OPTIONS: Array<{value: ScrollSpeed; label: string}> = [
@@ -432,7 +432,7 @@ export function App() {
             {s.visible ? "안경 표시 중" : "안경 숨김"}
           </button>
           <span className="pill count">
-            ✓ {done}/{total} · ✎ {notes.length}
+            ✓ {done}/{total} · 📝 {notes.length}
           </span>
           {pages > 1 ? (
             <span className="pill count">
@@ -656,7 +656,7 @@ export function App() {
         <div className="card-head">
           <h2>현장 받아쓰기</h2>
           <span className="muted small">
-            ✎ {notes.length}줄 · 최신순{notesPages > 1 ? ` · ${notesPage + 1}/${notesPages}쪽` : ""}
+            📝 {notes.length}줄 · 최신순{notesPages > 1 ? ` · ${notesPage + 1}/${notesPages}쪽` : ""}
           </span>
         </div>
 
@@ -699,6 +699,21 @@ export function App() {
             말로도 <b>"받아쓰기 켜"</b> / <b>"받아쓰기 꺼"</b>.
           </p>
         </div>
+
+        {s.voiceFiltered && dictateOn && s.settings.dictateFilter !== "all" ? (
+          <div className="error warn filtered-note" role="status">
+            <span>
+              방금 <b>“{s.voiceFiltered.text}”</b> 는 잡담 필터 때문에 저장되지 않았어요.
+            </span>
+            <button
+              type="button"
+              className="btn primary small-btn"
+              onClick={() => updateSettings({dictateFilter: "all"})}
+            >
+              🎙 전부 받아쓰기로 바꾸기
+            </button>
+          </div>
+        ) : null}
 
         <div className="big-actions">
           <button type="button" className="btn primary big" onClick={() => void copyAll()}>
@@ -1136,14 +1151,15 @@ export function App() {
 
       {/* ── 6) 안경 조작 도움말 ─────────────────────────────────── */}
       <section className="card help">
-        <h2>안경 화면 (자동 스크롤 — v1.3.0)</h2>
+        <h2>안경 화면 (자동 스크롤 — v1.4.0)</h2>
         <ul>
-          <li>머리글 1줄: <b>✓완료/전체 · ✎메모수 · 🎙대기|자동|전체|꺼짐</b> + 스크롤 중이면 <b>[2/5]</b> 진행 표시</li>
+          <li>머리글 1줄: <b>✓완료/전체 · 📝메모수 · 🎙자동|대기|전체|꺼짐</b> + 스크롤 중이면 <b>[2/5]</b> 진행 표시</li>
+          <li><b>음성 피드백 (v1.4.0)</b>: 말하는 중에는 머리글이 <b>🎙 [듣는 중인 문구]</b> 로 바뀌어 바로 보이고(4초 뒤 원래 머리글), 받아쓰기가 저장되면 맨 아래에 <b>📝 [문구]</b> 줄이 바로 보입니다. 잡담 필터로 걸러지면 <b>🎙 필터됨: [문구]</b> 가 3초 떠서 마이크는 살아 있음을 알려 줍니다</li>
           <li>한 화면을 세로 전체(288px)로 꽉 채워 <b>기본 7줄(머리글 1 + 본문 6)</b> — 호스트가 실제 줄 수를 알려 주면 그 최대치를 쓰고, 폰에서 <b>자동(최대) / 5줄 / 6줄 / 7줄 / 8줄</b>로 바로 조절할 수 있습니다</li>
           <li>긴 줄은 한글 약 27자(영문·숫자 섞이면 35~45자)로 자동 줄바꿈되고, 한 화면을 넘으면 <b>자동 스크롤</b>로 한 줄씩 내려가며 전체를 순서대로 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로 순환)</li>
           <li>기본 <b>보통 2.5초</b>당 1줄 · 폰에서 <b>느리게 4초 / 보통 2.5초 / 빠르게 1.5초</b>와 ON/OFF 선택 (기본 ON)</li>
-          <li>둘 다 있으면 본문을 반으로 나눠 위쪽 체크리스트(현재 페이지) + 아래쪽 최신 받아쓰기(✎) (기본 3+3줄) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
-          <li>새 문장이 들어오면 안경은 맨 아래(최신)로 바로 이동합니다</li>
+          <li>둘 다 있으면 본문을 반으로 나눠 위쪽 체크리스트(현재 페이지) + 아래쪽 최신 받아쓰기(📝) (기본 3+3줄) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
+          <li>새 문장이 들어오면 안경은 맨 아래(최신 📝 줄)로 바로 이동합니다</li>
         </ul>
         <h2>안경 조작법 (G2)</h2>
         <ul>
@@ -1158,15 +1174,22 @@ export function App() {
         <h2>음성 명령 (안경 마이크) — 받아쓰기 신호 3종</h2>
         <ul>
           <li>
-            <b>호출어 "기록/메모"</b> (기본): <b>"기록 3745 1624"</b> / <b>"메모 9104 임신"</b>처럼 호출어로 시작한 말만
-            받아씀 (앞의 호출어·구두점은 지움). 그 외 잡담은 무시.
+            <b>목적·업무 명령만 (자동)</b> (v1.4.0 기본): 목적이 분명한 말만 받아씀 — ① 기록 명령어
+            <b>기록·메모·피클·저장</b>이 문장 앞·뒤·중간에 붙은 말("기록 3745 1624" · "3745 임신 기록해줘" · "9104 임신 메모해" —
+            명령어는 지우고 본문만 저장) ② 농가 업무 키워드(임신·공태·감정·재감정·무발정·피지·낭종·황체·난포·수정·치료·주사·처치·유산·분만·sf·f·KPN)가
+            든 말 ③ 소번호+KPN처럼 <b>3–4자리 숫자가 둘 이상</b>("3745 1624") 들어간 말. ④ <b>내비게이션·운전 안내</b>("시속"·"km"·"과속"·"단속"·"방지턱"·"우회전"·"신호 위반" 등)는 숫자가 있어도 차단
+            (호출어로 시작한 발화만 예외). ⑤ <b>"400m"·"60km"·"3분"·"500원"</b>처럼 단위가 붙은 숫자는 개체번호로 안 셈.
+            인사·감탄사·일상 대화("응", "그래", "밥 먹었어", "오늘 날씨 좋네")·목적 없는 단독 숫자("0231")는
+            거르고 안경에 <b>🎙 필터됨</b> 을 3초 띄웁니다.
           </li>
           <li>
-            <b>개체·축산 자동</b>: 3–4자리 개체번호나 현장 말(임신·공태·무발정·피지·재감정·수정·유산·분만·치료·주사·난포·황체·sf·f)이
-            들어간 말만 받아씀.
+            <b>호출어 "기록/메모"</b>: <b>"기록 3745 1624"</b> / <b>"메모 9104 임신"</b>처럼 호출어로 시작하거나
+            끝에 <b>"… 기록"</b> / <b>"… 기록해"</b> / <b>"… 기록해줘"</b> / <b>"… 기록하자"</b> / <b>"… 메모해"</b> /{" "}
+            <b>"… 저장해"</b> 가 붙은 말만 받아씀 (명령어·구두점은 지움). 그 외 잡담은 무시.
           </li>
           <li>
-            <b>전부</b>: 말한 모든 최종 발화를 받아씀.
+            <b>🎙 전부 받아쓰기</b>: 말한 모든 최종 발화를 받아씀(인사·잡담까지 전부 저장, 기록 명령어가 붙으면 그
+            명령어만 지우고 저장). 필터에 막힌 말이 있을 땐 받아쓰기 카드에 뜨는 <b>🎙 전부 받아쓰기로 바꾸기</b> 버튼으로 1탭 전환.
           </li>
           <li>
             <b>"받아쓰기 켜"</b> / <b>"마이크 켜"</b> · <b>"받아쓰기 꺼"</b> / <b>"마이크 꺼"</b> — 받아쓰기 ON/OFF (필터와

@@ -30,20 +30,30 @@
  * transcription.configure() (it stalled the stream); forLanguage("ko-KR") first
  * with on() fallback, voiceLang switch, 구독 상태 + 마지막 인식 diagnostics and
  * interim 표시 (🎙 듣는 중).
+ *
+ * v1.4.0: 안경 머리글 음성 피드백(듣는 중 🎙 4초 · 필터됨 3초), 📝 받아쓰기 줄 구분
+ * + bothShown()에서도 새 줄 자동 하단 스크롤, 기본 필터 smart(목적·업무 명령만 —
+ * 기록 명령어 앞·뒤·중간, 농가 업무 키워드, 소번호+KPN / 내비게이션 블랙리스트 /
+ * 400m·60km 같은 단위 숫자 제외), 대기 보드(빈 화면 대신 항상 표시,
+ * "화면 숨겨"일 때만 render([])), clearBoard 후 새 명령에서 능동 render()(no
+ * ifDisplayToken) 검증.
  */
 
 import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
 import type {AppState, Channels, DisplayDiagnostics} from "../src/shared/channels"
-import {scrollTickForTest, startMiniapp, stopTimersForTest} from "../src/background/app"
+import {expireVoiceFlashForTest, scrollTickForTest, startMiniapp, stopTimersForTest} from "../src/background/app"
 import {parseCowDb, searchCows, todayISO} from "../src/shared/cowdb"
 import {
+  dictationNumbers,
   filterDictation,
   isHistoryClose,
+  isNavigationChatter,
   isScrollCommand,
   matchDictationCommand,
   normalizeDictation,
   parseCowLookup,
+  stripRecordCommands,
 } from "../src/shared/voice"
 import {HEADER_MAX_UNITS, LINE_MAX_UNITS, scrollInfoFor, textWidth as emWidth, wrapText} from "../src/shared/scroll"
 
@@ -114,9 +124,12 @@ async function main() {
   await startMiniapp(fake.session)
   await fake.settled(20)
 
-  // 0) Initial state: empty checklist + no notes → clear frame.
-  assert.equal(renderCalls(fake).length, 1, "initial render")
-  assert.deepEqual(renderCalls(fake)[0][0], [], "initial frame is empty")
+  // 0) Initial state: empty checklist + no notes → v1.4.0 idle board (never a blank screen).
+  assert.equal(renderCalls(fake).length, 2, "initial render: capacity probe + real idle frame")
+  let idleLines = board(fake).lines
+  assert.equal(idleLines.length, 2, "idle board = header + one idle line")
+  assert.equal(idleLines[0], "피클 G2 · 🎙자동", "idle header: app name + mic filter badge")
+  assert.equal(idleLines[1], '🎙 대기 중 — "기록 …" 또는 개체번호로 시작', "idle line tells the user what to say")
 
   let st = await stateOf(fake)
   assert.equal(st.items.length, 0)
@@ -125,7 +138,7 @@ async function main() {
   assert.match(st.displayDebug || "", /화면 정보 없음/, "no display capabilities yet → assumed size")
   assert.equal(st.displayDiag?.ready, false, "displayDiag.ready false until capabilities.display arrives")
   assert.equal(st.settings.dictateEnabled, true, "v1.0.5: dictation on by default")
-  assert.equal(st.settings.dictateFilter, "trigger", "v1.0.5: default filter = trigger (wake word)")
+  assert.equal(st.settings.dictateFilter, "smart", "v1.4.0: default filter = smart (목적·업무 명령만 자동)")
   assert.equal(st.settings.autoScroll, true, "v1.2.0: auto-scroll on by default")
   assert.equal(st.settings.scrollSpeed, "normal", "v1.2.0: default scroll speed = normal (2.5s)")
   assert.equal(st.settings.screenRows, "auto", "v1.3.0: 한 화면 줄 수 default = auto (host capacity / 7 rows)")
@@ -140,13 +153,13 @@ async function main() {
   let rendersBefore = renderCalls(fake).length
   setCapabilities(fake, G2_CAPS)
   await fake.settled(20)
-  assert.equal(renderCalls(fake).length, rendersBefore + 1, "capabilities event triggers re-render")
+  assert.equal(renderCalls(fake).length, rendersBefore + 2, "capabilities event re-probes capacity and re-renders (probe + real idle frame)")
   st = await stateOf(fake)
   assert.equal(st.displayDiag?.ready, true)
   assert.equal(st.displayDiag?.width, 576)
   assert.equal(st.displayDiag?.height, 288)
   assert.equal(st.displayDiag?.canPosition, true)
-  assert.equal(st.displayDebug, "안경: 576×288 · cleared", "empty → cleared frame")
+  assert.equal(st.displayDebug, "안경: 576×288 · displayed", "v1.4.0: empty board shows the idle board (displayed, not cleared)")
   // The middle sections drive scroll steps explicitly; the real timer stays off
   // (the v1.2.0 section turns it on and checks a real tick).
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: false}})) as AppState
@@ -170,7 +183,7 @@ async function main() {
   assert.equal(opts && opts.durationMs, undefined, "no durationMs → pinned")
   let {lines} = board(fake)
   assert.equal(lines.length, 5, "header + 4 checklist items (no notes yet)")
-  assert.equal(lines[0], "✓ 0/4 · ✎ 0 · 🎙대기", "header: ✓완료/전체 · ✎메모수 · mic filter badge (long default title omitted)")
+  assert.equal(lines[0], "✓ 0/4 · 📝 0 · 🎙자동", "header: ✓완료/전체 · 📝메모수 · mic filter badge (long default title omitted)")
   assert.equal(lines[1], "□ 여성일 체크리스트")
   assert.equal(lines[2], "□ 0612 수정")
   assert.equal(lines[4], "□ 0455 감정")
@@ -194,7 +207,7 @@ async function main() {
   assert.equal(st.items[2]?.done, true)
   lines = board(fake).lines
   assert.equal(lines[3], "✓ 0231 낭종", "glasses synced on check")
-  assert.match(lines[0] as string, /✓ 1\/4 · ✎ 0/)
+  assert.match(lines[0] as string, /✓ 1\/4 · 📝 0/)
 
   // 3) Single tap on glasses checks the next unchecked item on this page.
   fake.emit(fake.session.input.onTouch, {kind: "single_tap"})
@@ -221,7 +234,7 @@ async function main() {
   assert.equal(st.pages, 2, "10 items / 6 per page = 2 pages (checklist only)")
   lines = board(fake).lines
   assert.equal(lines.length, 7, "v1.3.0: header + 6 items on page 1 = 7 rows (one full screen)")
-  assert.equal(lines[0], "여성일 · ✓ 0/10 · ✎ 0 · 🎙대기", "header: title + counts + mic (no [w/n] while everything fits)")
+  assert.equal(lines[0], "여성일 · ✓ 0/10 · 📝 0 · 🎙자동", "header: title + counts + mic (no [w/n] while everything fits)")
   assert.equal(lines[6], "□ 0105 항목6", "page 1 shows items 1–6 in one screen")
   assert.equal(st.scroll?.overflow, false, "6 body rows fit the 7-row screen → no scrolling")
   assert.equal(st.scroll?.windows, 1)
@@ -262,13 +275,18 @@ async function main() {
   assert.equal(st.settings.dictateFilter, "all")
   assert.match(board(fake).lines[0], /🎙전체$/, "header badge switches to 전체")
 
-  // Interim (isFinal:false) transcripts are ignored — but shown softly on the phone
-  // and recorded in the voice diagnostics (마지막 인식).
+  // Interim (isFinal:false) transcripts are never acted on — v1.4.0 shows the
+  // recognized words right away in the glasses header (🎙 …), on the phone and
+  // in the voice diagnostics (마지막 인식).
   await hear(fake, "0612 완료", false)
   st = await stateOf(fake)
   assert.equal(st.items[0]?.done, false, "interim result ignored")
   assert.equal(st.notes.length, 0)
   assert.match(st.lastVoice || "", /🎙 듣는 중: 0612 완료/, "v1.3.0: interim shows 🎙 듣는 중 on the phone")
+  lines = board(fake).lines
+  assert.equal(lines[0], "🎙 0612 완료", "v1.4.0: interim transcript is shown immediately in the glasses header")
+  assert.equal(lines[1], "□ 0612 수정", "interim leaves the checklist body untouched")
+  assert.equal(st.scroll?.header, "🎙 0612 완료", "phone preview shows the same 🎙 header")
   assert.equal(st.voice?.subscribed, true, "v1.3.0: voice subscription reported as subscribed")
   assert.equal(st.voice?.state, "subscribed")
   assert.equal(st.voice?.mode, "ko-KR", "v1.3.0: subscribed with forLanguage('ko-KR') like the translate app")
@@ -276,7 +294,8 @@ async function main() {
   assert.equal(st.voice?.lastText, "0612 완료")
   assert.equal(st.voice?.lastFinal, false, "interim is flagged as not final")
 
-  // "0612 완료" → checks the item AND leaves the dictated line.
+  // "0612 완료" → checks the item AND leaves the dictated line. The final line
+  // replaces the interim header flash and the new 📝 line is visible at once.
   await hear(fake, "0612 완료")
   st = await stateOf(fake)
   assert.equal(st.items[0]?.done, true, "voice 완료 checks the matching number")
@@ -287,11 +306,11 @@ async function main() {
   // Now both checklist and dictation share the board: 3 checklist + 3 notes.
   assert.equal(st.pages, 3, "9 items / 3 per page when notes share the board")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/9 · ✎ 1 · 🎙전체", "v1.2.0 wider row: the short list title now fits too")
+  assert.equal(lines[0], "여성일 · ✓ 1/9 · 📝 1 · 🎙전체", "v1.2.0 wider row: the short list title now fits too")
   assert.equal(lines[1], "✓ 0612 수정")
   assert.equal(lines[2], "□ 0231 낭종")
   assert.equal(lines[3], "□ 0455 감정")
-  assert.equal(lines[4], "✎ 0612 완료", "dictated line in the bottom area")
+  assert.equal(lines[4], "📝 0612 완료", "dictated line in the bottom area")
   assert.equal(lines.length, 5)
 
   // Spaced digits "3 7 4 5" and Korean digit names "영 이 삼 일 완료".
@@ -421,7 +440,7 @@ async function main() {
   assert.equal(st.items.length, 0)
   st = (await fake.request("clearNotes", {})) as AppState
   assert.equal(st.notes.length, 0)
-  assert.deepEqual(lastFrame(fake), [], "nothing left → clear frame")
+  assert.deepEqual(board(fake).lines, ["피클 G2 · 🎙전체", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'], "nothing left → idle board (never blank)")
 
   assert.equal(normalizeDictation("3 7 4 5"), "3745", "spaced digits join")
   assert.equal(normalizeDictation("삼칠사오"), "3745", "Korean digit run → digits")
@@ -451,9 +470,9 @@ async function main() {
   assert.equal(st.notesPage, 0, "newest window is shown")
   lines = board(fake).lines
   assert.equal(lines.length, 7, "v1.3.0: header + newest 6 notes = 7 rows (one full screen)")
-  assert.equal(lines[0], "✎ 8 · 1/2 · 🎙전체", "header: notes · window · mic (no [w/n] while everything fits)")
-  assert.equal(lines[1], "1234 공태 피지", "newest 6 notes start at row 1")
-  assert.equal(lines[6], "9050 수정", "latest line at the bottom")
+  assert.equal(lines[0], "📝 8 · 1/2 · 🎙전체", "header: notes · window · mic (no [w/n] while everything fits)")
+  assert.equal(lines[1], "📝 1234 공태 피지", "newest 6 notes start at row 1")
+  assert.equal(lines[6], "📝 9050 수정", "latest line at the bottom")
   assert.equal(st.scroll?.overflow, false)
   assert.equal(st.scroll?.rows, 6, "newest 6 notes = 6 wrapped rows")
   assert.equal(st.scroll?.window, 1, "all 6 body rows fit one screen")
@@ -465,10 +484,10 @@ async function main() {
   assert.equal(st.notesPage, 0)
   lines = board(fake).lines
   assert.equal(lines.length, 7)
-  assert.equal(lines[1], "9010 무발정", "window = newest 6 notes")
-  assert.equal(lines[5], "9050 수정")
-  assert.equal(lines[6], "9060 검진", "new line visible at the bottom")
-  assert.equal(lines[0], "✎ 9 · 1/2 · 🎙전체")
+  assert.equal(lines[1], "📝 9010 무발정", "window = newest 6 notes")
+  assert.equal(lines[5], "📝 9050 수정")
+  assert.equal(lines[6], "📝 9060 검진", "new line visible at the bottom")
+  assert.equal(lines[0], "📝 9 · 1/2 · 🎙전체")
 
   // Older window only on manual back-paging.
   await hear(fake, "다음 페이지")
@@ -478,7 +497,7 @@ async function main() {
   assert.equal(st.notes.length, 9, "page command never stored")
   lines = board(fake).lines
   assert.equal(lines.length, 4, "header + 3 older lines")
-  assert.equal(lines[1], "9104 임신")
+  assert.equal(lines[1], "📝 9104 임신")
   await hear(fake, "이전 페이지")
   st = await stateOf(fake)
   assert.equal(st.notesPage, 0, "이전 페이지 → newest window again")
@@ -508,8 +527,8 @@ async function main() {
   assert.equal(st.notesPage, 0, "new note auto-scrolls to the newest window")
   assert.equal(st.notes.length, 10)
   lines = board(fake).lines
-  assert.equal(lines[6], "9070 무발정", "newest line visible at the bottom")
-  assert.equal(lines[1], "9020 임신", "window = last 6 notes (all fit one screen)")
+  assert.equal(lines[6], "📝 9070 무발정", "newest line visible at the bottom")
+  assert.equal(lines[1], "📝 9020 임신", "window = last 6 notes (all fit one screen)")
   assert.equal(st.scroll?.row, 0, "all 6 body rows fit → top row 0")
 
   // 6) Simultaneous display & action: checklist page (≤3) + newest notes (≤3).
@@ -519,7 +538,7 @@ async function main() {
   st = (await fake.request("setText", {text: simList, title: "여성일"})) as AppState
   lines = board(fake).lines
   assert.equal(lines.length, 6, "v1.3.0: 5 items + header = 6 rows → one screen")
-  assert.equal(lines[0], "여성일 · ✓ 0/5 · ✎ 0 · 🎙전체", "header: title + counts + mic (no indicator while it fits)")
+  assert.equal(lines[0], "여성일 · ✓ 0/5 · 📝 0 · 🎙전체", "header: title + counts + mic (no indicator while it fits)")
   assert.equal(lines[5], "□ 3746 검진", "all 5 items on the first screen")
 
   // "3745 임신": dictated AND auto-checks 3745.
@@ -529,10 +548,10 @@ async function main() {
   assert.equal(st.notes[0]?.text, "3745 임신")
   assert.equal(st.pages, 2, "5 items / 3 per page when the board is shared")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 1 · 🎙전체")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · 📝 1 · 🎙전체")
   assert.equal(lines[1], "□ 0612 수정", "checklist top area")
   assert.equal(lines[3], "□ 0455 감정")
-  assert.equal(lines[4], "✎ 3745 임신", "dictation bottom area")
+  assert.equal(lines[4], "📝 3745 임신", "dictation bottom area")
   assert.equal(lines.length, 5)
 
   await hear(fake, "4496 1646 sf")
@@ -540,30 +559,30 @@ async function main() {
   st = await stateOf(fake)
   lines = board(fake).lines
   assert.equal(lines.length, 7, "3 checklist + 3 notes + header = 7 rows → fits, no scroll")
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 3 · 🎙전체")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · 📝 3 · 🎙전체")
   assert.equal(lines[1], "□ 0612 수정", "checklist top area")
   assert.equal(lines[3], "□ 0455 감정")
-  assert.equal(lines[4], "✎ 3745 임신")
-  assert.equal(lines[5], "✎ 4496 1646 sf")
-  assert.equal(lines[6], "✎ 9104 임신")
+  assert.equal(lines[4], "📝 3745 임신")
+  assert.equal(lines[5], "📝 4496 1646 sf")
+  assert.equal(lines[6], "📝 9104 임신")
 
   // 4 notes → the oldest of the 3-note window scrolls off.
   await hear(fake, "1234 공태 피지")
   st = await stateOf(fake)
   assert.equal(st.notesPages, 2, "4 notes / 3 per window = 2 windows")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 4 · 🎙전체")
-  assert.equal(lines[4], "✎ 4496 1646 sf", "notes area keeps the newest 3 notes")
-  assert.equal(lines[5], "✎ 9104 임신")
-  assert.equal(lines[6], "✎ 1234 공태 피지")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · 📝 4 · 🎙전체")
+  assert.equal(lines[4], "📝 4496 1646 sf", "notes area keeps the newest 3 notes")
+  assert.equal(lines[5], "📝 9104 임신")
+  assert.equal(lines[6], "📝 1234 공태 피지")
 
   await hear(fake, "9070 무발정")
   st = await stateOf(fake)
   lines = board(fake).lines
   assert.equal(lines.length, 7)
-  assert.equal(lines[4], "✎ 9104 임신")
-  assert.equal(lines[5], "✎ 1234 공태 피지")
-  assert.equal(lines[6], "✎ 9070 무발정", "latest dictated line always at the bottom")
+  assert.equal(lines[4], "📝 9104 임신")
+  assert.equal(lines[5], "📝 1234 공태 피지")
+  assert.equal(lines[6], "📝 9070 무발정", "latest dictated line always at the bottom")
 
   // Swipe to checklist page 2 (items 4–5, 3 per page).
   fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
@@ -572,10 +591,10 @@ async function main() {
   assert.equal(st.page, 1)
   lines = board(fake).lines
   assert.equal(lines.length, 6, "2 items + 3 notes + header = 6 rows → one screen")
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 5 · 🎙전체")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · 📝 5 · 🎙전체")
   assert.equal(lines[1], "✓ 3745 낭종")
   assert.equal(lines[2], "□ 3746 검진")
-  assert.equal(lines[3], "✎ 9104 임신")
+  assert.equal(lines[3], "📝 9104 임신")
 
   // "3746 완료" checks item 5 on the current page and records the line.
   await hear(fake, "3746 완료")
@@ -586,7 +605,7 @@ async function main() {
   assert.equal(st.notesPage, 0)
   lines = board(fake).lines
   assert.equal(lines[2], "✓ 3746 검진", "last checklist row + newest notes together")
-  assert.equal(lines[5], "✎ 3746 완료")
+  assert.equal(lines[5], "📝 3746 완료")
 
   // "3745 취소" unchecks across pages and adds no note.
   await hear(fake, "3745 취소")
@@ -614,12 +633,12 @@ async function main() {
   st = (await fake.request("setText", {text: truncList, title: "긴목록"})) as AppState
   lines = board(fake).lines
   assert.equal(lines.length, 7, "v1.3.0: header + 6-row window")
-  assert.equal(lines[0], "긴목록 · ✓ 0/7 · ✎ 7 [1/2] · 🎙전체", "8 rows (long item wraps to 2) → 2 windows alongside the 3-note window")
+  assert.equal(lines[0], "긴목록 · ✓ 0/7 · 📝 7 [1/2] · 🎙전체", "8 rows (long item wraps to 2) → 2 windows alongside the 3-note window")
   assert.equal(lines.some((l) => l.endsWith("…")), false, "v1.2.0: nothing is shortened with …")
   assert.ok(lines.slice(1).every((l) => emWidth(l) <= LINE_MAX_UNITS + 1e-9), "every wrapped row fits the 54-unit (Korean 27자) glasses row")
   assert.ok((lines[1] as string).startsWith("□ 가나다"), "long item row 1 starts with the check box")
   assert.equal(lines[2], "타파하", "v1.2.0: row 1 holds □ + 25자 (53 units), the remaining 3자 continue on the next row — nothing clipped")
-  const newestNote = `✎ ${st.notes[st.notes.length - 1]?.text}`
+  const newestNote = `📝 ${st.notes[st.notes.length - 1]?.text}`
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: true}})) as AppState
   assert.equal(st.scroll?.windows, 2, "8 rows / 6-body-row window = 2 windows")
   for (let i = 0; i < 20; i++) {
@@ -653,10 +672,10 @@ async function main() {
   assert.equal(st.page, 0)
   assert.equal(st.notifications.length, 2)
   lines = board(fake).lines
-  assert.equal(lines[0], "권영학 · ✓ 1/2 · ✎ 7 · 🎙전체", "header: title + counts + mic (2 items + 3 notes = 5 rows)")
+  assert.equal(lines[0], "권영학 · ✓ 1/2 · 📝 7 · 🎙전체", "header: title + counts + mic (2 items + 3 notes = 5 rows)")
   assert.equal(lines[1], "✓ 0412 감정")
   assert.equal(lines[2], "□ 0520 수정")
-  assert.equal(lines[3], "✎ 9070 무발정", "latest 3 notes still below the checklist")
+  assert.equal(lines[3], "📝 9070 무발정", "latest 3 notes still below the checklist")
 
   // Non-matching notification is ignored.
   fake.emit(fake.session.phone.notifications.on, {
@@ -750,7 +769,7 @@ async function main() {
   assert.equal(st.items.length, 0)
   assert.equal(st.notes.length, beforeRemove - 1)
   lines = board(fake).lines
-  assert.equal(lines[0], `✎ ${beforeRemove - 1} · 🎙전체`, "notes-only: count + mic (one page, no indicator)")
+  assert.equal(lines[0], `📝 ${beforeRemove - 1} · 🎙전체`, "notes-only: count + mic (one page, no indicator)")
   assert.equal(lines.length, 7, "header + 6 notes = 7 rows → one screen")
   assert.equal(st.scroll?.overflow, false)
   assert.equal(st.scroll?.rows, beforeRemove - 1, "6 notes = 6 rows fit one screen")
@@ -870,24 +889,55 @@ async function main() {
   st = (await fake.request("setSettings", {settings: {...st.settings, dictateEnabled: true, dictateFilter: "smart"}})) as AppState
   assert.match(board(fake).lines[0], /🎙자동$/, "header badge shows 자동 (smart)")
 
+  // smart (v1.4.0 default): only clear-purpose speech — wake/record commands,
+  // farm keywords or 소번호+KPN (2+ numbers). Greetings and bare single numbers
+  // are blocked, and the glasses header flashes `🎙 필터됨: …` for 3 seconds.
   await hear(fake, "안녕 오늘 점심 뭐 먹지")
-  await hear(fake, "그냥 잡담이야")
   st = await stateOf(fake)
   assert.equal(st.notes.length, 0, "smart: chit-chat ignored")
-  assert.equal(st.items[1]?.done, false, "smart: ignored speech does not touch the checklist")
+  let smartHeader = board(fake).lines[0] as string
+  assert.equal(smartHeader, "🎙 필터됨: 안녕 오늘 점심 뭐 먹지", "v1.4.0: filtered speech is shown briefly in the glasses header")
+  assert.equal(st.voiceFiltered?.text, "안녕 오늘 점심 뭐 먹지", "phone gets the filtered phrase")
+  assert.match(st.lastVoice || "", /필터됨/, "phone hint says the filter dropped it")
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
+  assert.match(board(fake).lines[0], /🎙자동$/, "header returns to the normal count line after the flash")
 
+  await hear(fake, "그냥 잡담이야")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 0, "smart: more chit-chat ignored")
+  assert.equal(st.items[1]?.done, false, "smart: ignored speech does not touch the checklist")
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
+
+  // A bare single number with no context is not a purposeful command in smart mode.
   await hear(fake, "0231")
   st = await stateOf(fake)
-  assert.equal(st.notes.length, 1, "smart: a 3–4 digit cow number passes")
-  assert.equal(st.notes[0]?.text, "0231")
-  assert.equal(st.items[1]?.done, true, "smart: number line auto-checks the checklist item")
+  assert.equal(st.notes.length, 0, "smart: a bare number without context is filtered")
+  assert.equal(st.items[1]?.done, false, "smart: bare number does not auto-check by itself")
+  assert.equal(board(fake).lines[0], "🎙 필터됨: 0231")
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
+
+  await hear(fake, "0231 임신")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 1, "smart: cow number + status keyword passes")
+  assert.equal(st.notes[0]?.text, "0231 임신")
+  assert.equal(st.items[1]?.done, true, "smart: number + keyword line auto-checks the checklist item")
+  assert.equal(st.voiceFiltered ?? null, null, "a stored line clears the filtered hint")
+
+  // Cow number + KPN (two 3–4 digit numbers) is purposeful too.
+  await hear(fake, "3745 1624")
+  st = await stateOf(fake)
+  assert.equal(st.notes.length, 2, "smart: number + KPN (two numbers) passes")
+  assert.equal(st.notes[1]?.text, "3745 1624")
 
   const smartLines = ["9104 임신", "4496 1646 sf", "1234 공태 피지", "9010 무발정", "9020 재감정", "9021 치료", "9022 f"]
   for (const line of smartLines) await hear(fake, line)
   st = await stateOf(fake)
   assert.deepEqual(
     st.notes.map((n) => n.text),
-    ["0231", ...smartLines],
+    ["0231 임신", "3745 1624", ...smartLines],
     "smart: numbers + farm keywords pass",
   )
 
@@ -933,15 +983,15 @@ async function main() {
   st = await stateOf(fake)
   assert.equal(st.notes.length, offCount + 1, "받아쓰기 켜 → all records again")
 
-  // An unknown filter value from settings falls back to the default (trigger).
+  // An unknown filter value from settings falls back to the default (smart).
   st = (await fake.request("setSettings", {
     settings: {...st.settings, dictateFilter: "bogus" as unknown as AppState["settings"]["dictateFilter"]},
   })) as AppState
-  assert.equal(st.settings.dictateFilter, "trigger", "invalid dictateFilter → trigger")
-  assert.match(board(fake).lines[0], /🎙대기$/)
+  assert.equal(st.settings.dictateFilter, "smart", "invalid dictateFilter → smart (default)")
+  assert.match(board(fake).lines[0], /🎙자동$/)
 
   const saved2 = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
-  assert.equal(saved2.settings.dictateFilter, "trigger")
+  assert.equal(saved2.settings.dictateFilter, "smart")
   assert.equal(saved2.settings.dictateEnabled, true)
 
   // Unit checks for the shared filter helper.
@@ -950,11 +1000,72 @@ async function main() {
   assert.equal(filterDictation("피클: 4496 1646 sf", "trigger"), "4496 1646 sf")
   assert.equal(filterDictation("3745 1624", "trigger"), null, "trigger blocks a line without a wake word")
   assert.equal(filterDictation("기록", "trigger"), null, "wake word alone → nothing")
-  assert.equal(filterDictation("3 7 4 5", "smart"), "3745", "smart joins spaced digits and passes the number")
+  assert.equal(filterDictation("3 7 4 5", "smart"), null, "smart: a bare single number (even joined digits) is blocked")
   assert.equal(filterDictation("9104 임신", "smart"), "9104 임신")
   assert.equal(filterDictation("f", "smart"), "f")
   assert.equal(filterDictation("오늘 점심 뭐 먹지", "smart"), null)
   assert.equal(filterDictation("그냥 잡담", "all"), "그냥 잡담")
+  // v1.4.0 smart criteria: purpose only.
+  assert.equal(filterDictation("3745 1624", "smart"), "3745 1624", "smart: 소번호 + KPN (two numbers) passes")
+  assert.equal(filterDictation("3745", "smart"), null, "smart: bare single number with no context blocked")
+  assert.equal(filterDictation("2026년에 만나자", "smart"), null, "smart: a year in chit-chat is not a cow number")
+  assert.equal(filterDictation("응", "smart"), null, "smart: interjection blocked")
+  assert.equal(filterDictation("그래", "smart"), null, "smart: interjection blocked")
+  assert.equal(filterDictation("밥 먹었어", "smart"), null, "smart: daily talk blocked")
+  assert.equal(filterDictation("오늘 날씨 좋네", "smart"), null, "smart: daily talk blocked")
+  assert.equal(filterDictation("기록 낭종 생겼어", "smart"), "낭종 생겼어", "smart: wake word works and is stripped")
+  // v1.4.0 record commands anywhere (앞·뒤·중간) — kept in trigger & smart & all.
+  assert.equal(filterDictation("3745 임신 기록해줘", "smart"), "3745 임신", "trailing 기록해줘 stripped (smart)")
+  assert.equal(filterDictation("3745 임신 기록해줘", "trigger"), "3745 임신", "trailing 기록해줘 stripped (trigger)")
+  assert.equal(filterDictation("3745 임신 기록", "trigger"), "3745 임신", "trailing 기록 stripped")
+  assert.equal(filterDictation("3745 임신 기록해", "smart"), "3745 임신", "trailing 기록해 stripped")
+  assert.equal(filterDictation("3745 임신 기록하자", "smart"), "3745 임신", "trailing 기록하자 stripped")
+  assert.equal(filterDictation("9104 임신 메모해", "smart"), "9104 임신", "trailing 메모해 stripped")
+  assert.equal(filterDictation("9050 수정 저장해", "trigger"), "9050 수정", "trailing 저장해 stripped")
+  assert.equal(filterDictation("3745 임신 기록 해 줘", "smart"), "3745 임신", "spaced 기록 해 줘 stripped")
+  assert.equal(filterDictation("3745 기록 임신", "smart"), "3745 임신", "middle 기록 stripped")
+  assert.equal(filterDictation("3745 임신 기록해줘", "all"), "3745 임신", "all strips the record command too")
+  assert.equal(filterDictation("기록해줘", "smart"), null, "record command with no body → ignored")
+  assert.equal(filterDictation("기록해줘", "trigger"), null, "record command with no body → ignored (trigger)")
+  assert.equal(filterDictation("기록", "smart"), null, "bare record command → ignored")
+  assert.equal(filterDictation("오늘 점심은 국밥이다", "all"), "오늘 점심은 국밥이다", "all keeps ordinary speech")
+  assert.deepEqual(stripRecordCommands("3745 임신 기록해줘"), {text: "3745 임신", found: true})
+  assert.deepEqual(stripRecordCommands("안녕"), {text: "안녕", found: false})
+
+  // v1.4.0 — 내비게이션/운전 안내 블랙리스트 + 단위 붙은 숫자 제외.
+  const navLines = [
+    "잠시 후 시속 60km 과속 신호 위반 단속 구간입니다",
+    "약 400m 앞 시속 60km 고정형 이동식 단속 지점입니다",
+    "과속 방지턱이 있습니다",
+    "약 300m 앞 시속 60km 과속 구간입니다",
+  ]
+  for (const nav of navLines) {
+    assert.equal(filterDictation(nav, "smart"), null, `smart blocks navigation chatter: ${nav}`)
+    assert.equal(isNavigationChatter(nav), true)
+  }
+  assert.equal(isNavigationChatter("8787 난산"), false, "a farm note is not navigation chatter")
+  assert.equal(filterDictation("우회전 후 직진입니다", "smart"), null, "turning guidance blocked")
+  assert.equal(filterDictation("하이패스 톨게이트 진입입니다", "smart"), null, "toll guidance blocked")
+  assert.equal(filterDictation("기록 8787 난산", "smart"), "8787 난산", "explicit wake word records even in smart")
+  assert.equal(filterDictation("8787 난산", "smart"), "8787 난산", "number + 난산 passes smart")
+  assert.equal(
+    filterDictation("8787 특이사항에 난산 기록해", "smart"),
+    "8787 특이사항에 난산",
+    "trailing 기록해 stripped; number + 난산 saved",
+  )
+  assert.equal(
+    filterDictation("기록 400m 앞 시속 60km", "smart"),
+    "400m 앞 시속 60km",
+    "an explicit wake word overrides the navigation blacklist",
+  )
+  assert.equal(filterDictation("400m 앞 3745 임신", "smart"), null, "navigation chatter with a cow number is still blocked")
+  assert.deepEqual(
+    dictationNumbers("약 400m 앞 300m 60km 3분 10시 500원 2% 3745 임신"),
+    ["3745"],
+    "v1.4.0: numbers with m/km/분/시/원/% units are not cow numbers",
+  )
+  assert.deepEqual(dictationNumbers("8787 난산"), ["8787"], "a bare cow number before a word counts")
+  assert.deepEqual(dictationNumbers("3745 1624"), ["3745", "1624"], "cow + KPN numbers both count")
 
   // 13) v1.0.6 — end-of-visit voice controls: "피클로 보내" (shareNotes) and
   //     "새로 시작" / "화면 비워" (clearBoard). Both are control commands:
@@ -1059,18 +1170,34 @@ async function main() {
   assert.equal(st.notesPage, 0)
   assert.equal(st.lastVoice, "새로 시작 (화면 비움)")
   assert.equal(st.notes.some((n) => n.text.indexOf("새로 시작") !== -1), false, "새로 시작 not stored")
-  assert.equal(renderCalls(fake).length, rendersBefore2 + 1, "새로 시작 renders just the banner")
+  assert.equal(st.visible, true, "v1.4.0: clearBoard keeps the screen visible")
+  assert.equal(renderCalls(fake).length, rendersBefore2 + 1, "새로 시작 renders the idle board with the clear banner")
   let clearArgs = renderCalls(fake)[renderCalls(fake).length - 1]
   let clearFrame = clearArgs[0] as Frame
-  assert.equal(clearFrame.length, 1, "banner is one element")
+  assert.equal(clearFrame.length, 1, "board is one element")
   assert.equal(clearFrame[0]?.id, "board")
-  assert.equal(clearFrame[0]?.text, "✓ 화면 비움 · 새로 시작", "clear banner text on the glasses")
-  assert.equal((clearArgs[1] as {durationMs?: number} | undefined)?.durationMs, 2000, "banner auto-clears after 2s")
+  assert.equal(
+    (clearArgs[1] as {durationMs?: number} | undefined)?.durationMs,
+    undefined,
+    "v1.4.0: no durationMs banner — the idle board stays pinned after the clear",
+  )
+  let clearLines = board(fake).lines
+  assert.equal(clearLines[0], "✓ 화면 비움 · 새로 시작", "v1.4.0: clear banner is shown as the idle-board header")
+  assert.equal(clearLines[1], '🎙 대기 중 — "기록 …" 또는 개체번호로 시작', "idle line stays under the banner (screen never goes blank)")
   const savedClear = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
   assert.equal(savedClear.items.length, 0, "cleared checklist saved in storage")
   assert.equal(savedClear.notes.length, 0, "cleared notes saved in storage")
 
-  // "화면 비워" / "전체 삭제" / "초기화" — same clear, also with dictation OFF.
+  // v1.4.0 — after the 2s banner the idle board stays with its normal header.
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
+  assert.deepEqual(
+    board(fake).lines,
+    ["피클 G2 · 🎙대기", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "idle board remains after the clear banner expires",
+  )
+
+  // "화면 비워" / "전체 삭제" / "초기화" / "다 지워" — same clear, also with dictation OFF.
   st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
   await hear(fake, "기록 9104 임신")
   await hear(fake, "받아쓰기 꺼")
@@ -1082,20 +1209,43 @@ async function main() {
   assert.equal(st.items.length, 0, "화면 비워 clears the checklist with dictation off")
   assert.equal(st.notes.length, 0, "화면 비워 clears notes with dictation off")
   assert.equal(st.lastVoice, "새로 시작 (화면 비움)")
-  clearArgs = renderCalls(fake)[renderCalls(fake).length - 1]
-  clearFrame = clearArgs[0] as Frame
-  assert.equal(clearFrame[0]?.text, "✓ 화면 비움 · 새로 시작")
-  assert.equal((clearArgs[1] as {durationMs?: number} | undefined)?.durationMs, 2000)
+  assert.equal(board(fake).lines[0], "✓ 화면 비움 · 새로 시작")
+  assert.equal(board(fake).lines[1], '🎙 대기 중 — "기록 …" 또는 개체번호로 시작')
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
 
   st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
   await hear(fake, "전체 삭제")
   st = await stateOf(fake)
   assert.equal(st.items.length, 0, "전체 삭제 clears the checklist")
+  assert.equal(board(fake).lines[0], "✓ 화면 비움 · 새로 시작")
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
+
+  // v1.4.0 — "다 지워" / "다 지워줘" / "모두 지워" also match clearBoard.
+  for (const phrase of ["다 지워", "다 지워줘", "모두 지워", "모두 지워줘", "다 지우", "전부 지워"]) {
+    st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
+    assert.equal(st.items.length, 4)
+    await hear(fake, phrase)
+    st = await stateOf(fake)
+    assert.equal(st.items.length, 0, `"${phrase}" clears the checklist (clearBoard)`)
+    assert.equal(st.visible, true, `"${phrase}" keeps the screen visible`)
+    assert.equal(board(fake).lines[0], "✓ 화면 비움 · 새로 시작", `"${phrase}" shows the clear banner on the idle board`)
+    await expireVoiceFlashForTest()
+    await fake.settled(20)
+  }
+  assert.equal(matchDictationCommand("다 지워"), "clearBoard")
+  assert.equal(matchDictationCommand("다 지워줘"), "clearBoard")
+  assert.equal(matchDictationCommand("모두 지워"), "clearBoard")
+  assert.equal(matchDictationCommand("다 지워 줘"), "clearBoard")
+
   st = (await fake.request("setText", {text: endList, title: "여성일"})) as AppState
   await hear(fake, "초기화")
   st = await stateOf(fake)
   assert.equal(st.items.length, 0, "초기화 clears the checklist")
   assert.equal(st.notes.length, 0)
+  await expireVoiceFlashForTest()
+  await fake.settled(20)
   await hear(fake, "받아쓰기 켜")
   st = await stateOf(fake)
   assert.equal(st.settings.dictateEnabled, true, "dictation back on for the next run")
@@ -1144,11 +1294,11 @@ async function main() {
   assert.equal(st.notes.length, 0, "a lookup never adds a dictated note")
   assert.equal(st.items.length, 0, "a lookup leaves the checklist alone")
 
-  // "닫아" → 보드로 복귀 (보드는 비어 있어 clear frame)
+  // "닫아" → 보드로 복귀 (보드는 비어 있어 대기 보드)
   await hear(fake, "닫아")
   st = await stateOf(fake)
   assert.equal(st.history ?? null, null, '"닫아" closes the history view')
-  assert.deepEqual(lastFrame(fake), [], "back to the empty board")
+  assert.deepEqual(board(fake).lines, ["피클 G2 · 🎙대기", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'], "back to the idle board")
 
   // 잘못된 DB → 오류만 남기고 DB 없음 유지
   let stErr = (await fake.request("loadCowDb", {text: "{요"})) as AppState
@@ -1208,7 +1358,7 @@ async function main() {
   st = await stateOf(fake)
   assert.equal(st.history ?? null, null, '"체크리스트" closes the history view')
   assert.equal(st.settings.dictateEnabled, true, '"체크리스트" in the history view does not turn dictation off')
-  assert.equal(board(fake).lines[0], "가람목장 · ✓ 0/3 · ✎ 0 · 🎙대기", "checklist board back on the glasses (title now fits)")
+  assert.equal(board(fake).lines[0], "가람목장 · ✓ 0/3 · 📝 0 · 🎙대기", "checklist board back on the glasses (title now fits)")
 
   // "이력 3157" + 안경 한 번 탭 → 닫기 (항목 체크 금지)
   await hear(fake, "이력 3157")
@@ -1219,7 +1369,7 @@ async function main() {
   st = await stateOf(fake)
   assert.equal(st.history ?? null, null, "single tap closes the history view")
   assert.equal(st.items[0]?.done, false, "single tap while viewing history does not check an item")
-  assert.equal(board(fake).lines[0], "가람목장 · ✓ 0/3 · ✎ 0 · 🎙대기")
+  assert.equal(board(fake).lines[0], "가람목장 · ✓ 0/3 · 📝 0 · 🎙대기")
 
   // 1건 매칭 — "다솜목장 4496"(농장명) → 상세 4줄 + 탭 안내
   await hear(fake, "다솜목장 4496")
@@ -1523,7 +1673,7 @@ async function main() {
   await f2.settled(20)
   s2 = (await f2.request("getState", {})) as AppState
   assert.equal(s2.doc ?? null, null, "single tap closes the doc")
-  assert.deepEqual(board(f2).lines.slice(1), ["3745 임신"], "board back (notes-only)")
+  assert.deepEqual(board(f2).lines.slice(1), ["📝 3745 임신"], "board back (notes-only)")
 
   s2 = (await f2.request("showDoc", {text: answer})) as AppState
   assert.match(board(f2).lines[0] || "", /^📄 긴 글 \[1\/\d+\]$/, "no title → 📄 긴 글")
@@ -1572,12 +1722,18 @@ async function main() {
   let s3 = (await f3.request("getState", {})) as AppState
   assert.equal(s3.voice?.subscribed, true, "v1.3.0: forLanguage failure → on() fallback keeps the mic subscribed")
   assert.equal(s3.voice?.mode, "auto", "fallback subscription mode = auto (on)")
+  const f3NotesBefore = ((await f3.request("getState", {})) as AppState).notes.length
   f3.hear("3745 완료")
   await f3.settled(20)
   s3 = (await f3.request("getState", {})) as AppState
   assert.ok((s3.voice?.lastAt || 0) > 0, "fallback stream delivers events (last receive time)")
   assert.equal(s3.voice?.lastText, "3745 완료")
   assert.equal(s3.voice?.lastFinal, true, "final utterance flagged as final")
+  // v1.4.0: this bare "3745 완료" has no matching checklist item → smart filter
+  // dropped it and flashed 🎙 필터됨; end that flash so its timer cannot fire mid-section.
+  assert.equal(s3.notes.length, f3NotesBefore, "v1.4.0: smart drops a check command with no matching item")
+  await expireVoiceFlashForTest()
+  await f3.settled(20)
 
   // (A fresh fake with no storage keeps the previous in-memory board → clear it.)
   await f3.request("clearAll", {})
@@ -1624,12 +1780,205 @@ async function main() {
 
   stopTimersForTest()
 
+  // 17) v1.4.0 — 안경 머리글 음성 피드백(듣는 중 · 필터됨) · 📝 받아쓰기 구분 ·
+  //     smart 기본 필터(목적·업무 명령만 + 내비 차단 + 기록 명령어).
+  const f4 = fakeSession<Channels>()
+  f4.connect(true, "Even Realities G2")
+  await startMiniapp(f4.session)
+  await f4.settled(20)
+  setCapabilities(f4, G2_CAPS)
+  await f4.settled(20)
+  await f4.request("clearAll", {})
+  await f4.request("clearNotes", {})
+  let s4 = (await f4.request("getState", {})) as AppState
+  s4 = (await f4.request("setSettings", {
+    settings: {...s4.settings, autoScroll: false, dictateFilter: "smart", dictateEnabled: true, voiceControl: true, screenRows: "auto"},
+  })) as AppState
+  assert.equal(s4.settings.dictateFilter, "smart", "v1.4.0: default/smart filter active")
+  assert.deepEqual(
+    board(f4).lines,
+    ["피클 G2 · 🎙자동", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "v1.4.0: an empty board shows the idle board instead of a blank screen",
+  )
+
+  // 17a) 빈 화면에서도 듣는 중(interim)이 머리글에 바로 보이고, 만료되면 대기 보드로 돌아온다.
+  await hear(f4, "임신", false)
+  assert.deepEqual(
+    board(f4).lines,
+    ["🎙 임신", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "v1.4.0: interim transcript replaces the idle header (idle line stays underneath)",
+  )
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 0, "interim never stores a note")
+  assert.equal(s4.scroll?.kind, "board")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+  assert.deepEqual(
+    board(f4).lines,
+    ["피클 G2 · 🎙자동", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "the interim flash ends on the idle board (never blank)",
+  )
+
+  // 17b) 잡담 필터로 걸러지면 빈 화면에서도 `🎙 필터됨: …` 이 보인다.
+  await hear(f4, "안녕하세요 테스트")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 0, "smart blocks a greeting")
+  assert.deepEqual(
+    board(f4).lines,
+    ["🎙 필터됨: 안녕하세요 테스트", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "filtered greeting shown in the glasses header over the idle board",
+  )
+  assert.equal(s4.voiceFiltered?.text, "안녕하세요 테스트", "phone gets the filtered phrase for the 1-tap switch")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+  assert.deepEqual(
+    board(f4).lines,
+    ["피클 G2 · 🎙자동", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "the filtered flash ends on the idle board",
+  )
+
+  // 17c) 내비게이션 안내 음성은 3자리 숫자가 있어도 통째로 거른다.
+  const navSpeak = [
+    "잠시 후 시속 60km 과속 신호 위반 단속 구간입니다",
+    "약 400m 앞 시속 60km 고정형 이동식 단속 지점입니다",
+    "과속 방지턱이 있습니다",
+    "약 300m 앞 시속 60km 과속 구간입니다",
+  ]
+  for (const nav of navSpeak) {
+    await hear(f4, nav)
+    s4 = await stateOf(f4)
+    assert.equal(s4.notes.length, 0, `navigation announcement is filtered: ${nav}`)
+    assert.match(board(f4).lines[0] as string, /^🎙 필터됨: /, "filtered navigation shows 🎙 필터됨 in the header")
+    await expireVoiceFlashForTest()
+    await f4.settled(20)
+  }
+
+  // 17d) 실제 업무 발화 — 난산·기록해·기록 호출어 모두 정상 저장.
+  await hear(f4, "8787 난산")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 1, '"8787 난산" passes the smart filter')
+  assert.equal(s4.notes[0]?.text, "8787 난산")
+  let f4lines = board(f4).lines
+  assert.equal(f4lines[0], "📝 1 · 🎙자동", "normal notes-only header (📝 count) after saving")
+  assert.equal(f4lines[1], "📝 8787 난산", "the dictated line is a 📝 row")
+
+  await hear(f4, "8787 특이사항에 난산 기록해")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 2, "trailing 기록해 passes smart and is stored")
+  assert.equal(s4.notes[1]?.text, "8787 특이사항에 난산", "trailing 기록해 is stripped from the stored line")
+  assert.equal(board(f4).lines[2], "📝 8787 특이사항에 난산")
+
+  await hear(f4, "기록 8787 난산")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 3, "explicit 기록 wake word passes smart")
+  assert.equal(s4.notes[2]?.text, "8787 난산", "leading 기록 is stripped")
+
+  // 17e) 체크리스트(긴 항목이 줄바꿈됨) + 받아쓰기 동시 표시에서도 새 메모가 바로 보인다.
+  const longRow = "가나다라마바사아자차카타파하가나다라마바사아자차카타파하"
+  const mixList = [longRow, longRow, "0231 낭종", "0455 감정"].join("\n")
+  s4 = (await f4.request("setText", {text: mixList, title: "여성일"})) as AppState
+  assert.equal(s4.items.length, 4)
+  await hear(f4, "0231 낭종 기록해줘")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 4)
+  assert.equal(s4.notes[3]?.text, "0231 낭종", "trailing 기록해줘 stripped; number + 낭종 kept")
+  assert.equal(s4.items[2]?.done, true, "the dictated number auto-checks the checklist item")
+  assert.equal(s4.scroll?.overflow, true, "wrapped checklist + notes exceed one screen")
+  assert.equal(s4.scroll?.row, s4.scroll?.rows ? (s4.scroll?.rows || 0) - (s4.scroll?.viewport || 0) : -1, "scroll snapped to the bottom window")
+  const vis4 = s4.scroll?.visible || []
+  assert.equal(vis4[vis4.length - 1], "📝 0231 낭종", "v1.4.0: the newly dictated 📝 line is in the visible window right away")
+  assert.ok(vis4.some((l) => l.startsWith("📝 ")), "notes are clearly marked with 📝")
+  f4lines = board(f4).lines
+  assert.equal(f4lines[f4lines.length - 1], "📝 0231 낭종")
+  assert.match(f4lines[0] as string, /여성일 · ✓ 1\/4 · 📝 4/)
+
+  // 17f) 체크리스트가 떠 있을 때 듣는 중(interim)은 머리글만 바꾸고, 만료되면 돌아온다.
+  await hear(f4, "0231", false)
+  f4lines = board(f4).lines
+  assert.equal(f4lines[0], "🎙 0231", "interim replaces only the header while the board stays")
+  assert.equal(f4lines[1]?.startsWith("□ 가나다"), true, "body rows stay on screen during interim")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 4/, "normal header returns after the interim flash expires")
+
+  // 17g) 필터된 말은 안경 머리글에 3초 뜨고 본문은 그대로.
+  await hear(f4, "오늘 날씨 좋네")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 4, "daily talk is not stored")
+  f4lines = board(f4).lines
+  assert.equal(f4lines[0], "🎙 필터됨: 오늘 날씨 좋네", "filtered speech flashes in the glasses header")
+  assert.equal(f4lines.length, 7, "body rows unchanged (header + 6-row window)")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 4/)
+
+  // 17h) 🎙 전부 받아쓰기(all)로 바꾸면 같은 말도 저장된다.
+  s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "all"}})) as AppState
+  await hear(f4, "오늘 날씨 좋네")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 5, "all stores the same utterance")
+  assert.equal(s4.notes[4]?.text, "오늘 날씨 좋네")
+  assert.equal(board(f4).lines[board(f4).lines.length - 1], "📝 오늘 날씨 좋네")
+
+  // 17i) 호출어(trigger) 필터에서도 끝에 붙은 기록 명령어는 저장된다.
+  s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "trigger"}})) as AppState
+  await hear(f4, "9104 임신 기록해줘")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 6, "trigger accepts a trailing 기록해줘")
+  assert.equal(s4.notes[5]?.text, "9104 임신")
+
+  // 17j) "다 지워" → 대기 보드 → 새 받아쓰기·명령 즉시 다시 표시 (v1.4.0 버그 수정 확인).
+  s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "smart"}})) as AppState
+  await hear(f4, "다 지워")
+  s4 = await stateOf(f4)
+  assert.equal(s4.items.length, 0, "다 지워 clears the checklist")
+  assert.equal(s4.notes.length, 0, "다 지워 clears the notes")
+  assert.equal(s4.visible, true, "다 지워 keeps state.visible = true")
+  let cl4 = board(f4).lines
+  assert.equal(cl4[0], "✓ 화면 비움 · 새로 시작", "clear banner on the idle-board header")
+  assert.equal(cl4[1], '🎙 대기 중 — "기록 …" 또는 개체번호로 시작', "idle line stays under the banner")
+  await expireVoiceFlashForTest()
+  await f4.settled(20)
+  cl4 = board(f4).lines
+  assert.equal(cl4[0], "피클 G2 · 🎙자동", "idle board stays after the clear banner (screen is not blank)")
+  assert.equal(cl4[1], '🎙 대기 중 — "기록 …" 또는 개체번호로 시작')
+
+  // New dictation after the clear → a fresh render goes out, without ifDisplayToken.
+  const rendersBeforeNew = renderCalls(f4).length
+  await hear(f4, "8721 난산")
+  s4 = await stateOf(f4)
+  assert.equal(s4.notes.length, 1, "new dictation after clearBoard is stored")
+  assert.equal(s4.notes[0]?.text, "8721 난산")
+  assert.ok(renderCalls(f4).length > rendersBeforeNew, "a new render() call is made after clearBoard + new dictation")
+  const newArgs = renderCalls(f4)[renderCalls(f4).length - 1]
+  assert.equal(
+    (newArgs[1] as {ifDisplayToken?: string} | undefined)?.ifDisplayToken,
+    undefined,
+    "active sync renders never pass ifDisplayToken (they take the display fresh)",
+  )
+  cl4 = board(f4).lines
+  assert.equal(cl4[0], "📝 1 · 🎙자동", "board header is back with the new note count")
+  assert.equal(cl4[1], "📝 8721 난산", "new note is shown on the glasses right away")
+  assert.equal((s4.scroll?.visible || [])[0], "📝 8721 난산", "phone preview shows the new note too")
+
+  // Only an explicit "화면 숨겨" clears the display completely; "화면 켜" brings the idle board back.
+  await hear(f4, "화면 숨겨")
+  assert.deepEqual(lastFrame(f4), [], "only 화면 숨겨 (visible=false) renders an empty frame")
+  await hear(f4, "화면 켜")
+  s4 = await stateOf(f4)
+  assert.equal(s4.visible, true, "screen visible again after 화면 켜")
+  cl4 = board(f4).lines
+  assert.equal(cl4[0], "📝 1 · 🎙자동", "the stored note is back on the glasses after 화면 켜")
+  assert.equal(cl4[1], "📝 8721 난산")
+
+  stopTimersForTest()
+
   console.log(
     "smoke test OK —",
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.3.0 7-row screen + host capacity + screenRows 5~8 + voice forLanguage/on + 마지막 인식; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.4.0 voice header flash 🎙/필터됨 + 📝 rows + smart default 목적·업무 명령만 + 기록 명령어 앞·뒤·중간 + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 

@@ -87,8 +87,9 @@ const DEFAULT_SETTINGS: Settings = {
   listen: true,
   voiceControl: true,
   dictateEnabled: true,
-  // 가장 잡담 차단이 확실한 호출어("기록"/"메모"/"피클") 모드가 기본.
-  dictateFilter: "trigger",
+  // v1.4.0 — 기본은 목적·업무 명령만(자동): 호출어(기록/메모/피클)·농가 키워드·
+  // 소번호+KPN 같은 업무 맥락만 받아쓰고, 인사·잡담·단독 숫자는 거른다.
+  dictateFilter: "smart",
   // v1.1.0: DB가 로드돼 있으면 체크리스트에 없는 4자리 숫자 단독 발화도 이력 조회.
   cowBareLookup: true,
   // v1.2.0: 줄을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
@@ -172,6 +173,23 @@ let canvasSig = ""
 
 let retryCount = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+// v1.4.0 — short voice feedback in the glasses header.
+//  - "interim": 🎙 {듣는 중인 문구} 4초 — final이 오거나 받아쓰기 줄이 저장되면 끝.
+//  - "filtered": 🎙 필터됨: {짧은문구} 3초 — 잡담 필터(trigger/smart)가 버린 발화.
+//  - "banner": {문구} 2초 — "✓ 화면 비움 · 새로 시작" 같은 확인 배너.
+// The board itself stays the single text element: the flash replaces the header
+// row for its duration (idle board stays underneath).
+type VoiceFlashKind = "interim" | "filtered" | "banner"
+interface VoiceFlash {
+  text: string
+  kind: VoiceFlashKind
+  until: number
+}
+const VOICE_FLASH_INTERIM_MS = 4000
+const VOICE_FLASH_FILTERED_MS = 3000
+let voiceFlash: VoiceFlash | null = null
+let voiceFlashTimer: ReturnType<typeof setTimeout> | null = null
 
 /** Single text element that carries the whole board (header + items). */
 const BOARD_ID = "board"
@@ -444,16 +462,64 @@ function buildBoardRows(): ViewRow[] {
     }
   }
   if (hasNotes) {
-    const prefix = hasItems ? "✎ " : ""
+    // v1.4.0 — 받아쓰기 메모는 체크리스트와 확실히 구분되도록 항상 `📝 ` 로 시작.
     for (const note of notesWindow()) {
-      for (const text of wrapText(`${prefix}${note.text}`, LINE_MAX_UNITS)) rows.push({text})
+      for (const text of wrapText(`📝 ${note.text}`, LINE_MAX_UNITS)) rows.push({text})
     }
   }
   return rows
 }
 
-/** Board header (`✓완료/전체 · ✎메모수 · 🎙대기` + `[2/5]` when scrolling). */
+/** v1.4.0 — the idle line shown when both checklist and notes are empty (board is never blank). */
+const IDLE_LINE = '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'
+
+/** v1.4.0 — the active voice feedback line (`🎙 …` / `🎙 필터됨: …`) or null when expired. */
+function voiceFlashHeader(): string | null {
+  if (!voiceFlash) return null
+  if (Date.now() >= voiceFlash.until) return null
+  const label =
+    voiceFlash.kind === "filtered"
+      ? `🎙 필터됨: ${voiceFlash.text}`
+      : voiceFlash.kind === "banner"
+        ? voiceFlash.text
+        : `🎙 ${voiceFlash.text}`
+  return fitWidth(label, LINE_MAX_UNITS)
+}
+
+function cancelVoiceFlashTimer(): void {
+  if (voiceFlashTimer) {
+    clearTimeout(voiceFlashTimer)
+    voiceFlashTimer = null
+  }
+}
+
+/** v1.4.0 — put `text` in the glasses header for `ms`, then restore the normal header. */
+function setVoiceFlash(text: string, kind: VoiceFlashKind, ms: number): void {
+  const t = (text || "").replace(/\s+/g, " ").trim()
+  if (!t) return
+  voiceFlash = {text: t, kind, until: Date.now() + ms}
+  cancelVoiceFlashTimer()
+  voiceFlashTimer = setTimeout(() => {
+    voiceFlashTimer = null
+    if (voiceFlash && Date.now() >= voiceFlash.until) {
+      voiceFlash = null
+      // Redraw so the normal header (or a cleared empty board) comes back.
+      void renderGlasses(true)
+    }
+  }, ms)
+}
+
+/** v1.4.0 — drop the current flash (new final utterance / new screen). */
+function clearVoiceFlash(): void {
+  cancelVoiceFlashTimer()
+  voiceFlash = null
+}
+
+/** Board header (`✓완료/전체 · 📝메모수 · 🎙대기` + `[2/5]` when scrolling). */
 function buildBoardHeader(info: ScrollInfo): string {
+  // v1.4.0 — while listening / after a filtered utterance the header itself shows 🎙 feedback.
+  const flash = voiceFlashHeader()
+  if (flash) return flash
   const hasItems = state.items.length > 0
   const indicator = scrollIndicator(info)
   const indSuffix = indicator ? ` ${indicator}` : ""
@@ -461,7 +527,7 @@ function buildBoardHeader(info: ScrollInfo): string {
   const nPages = notesPageCount()
   let header: string
   if (!hasItems) {
-    header = `✎ ${state.notes.length}`
+    header = `📝 ${state.notes.length}`
     if (nPages > 1) {
       const suffix = ` · ${state.notesPage + 1}/${nPages}`
       if (textWidth(header + suffix + indSuffix + mic) <= HEADER_MAX_UNITS) header += suffix
@@ -470,11 +536,11 @@ function buildBoardHeader(info: ScrollInfo): string {
     let done = 0
     for (const it of state.items) if (it.done) done += 1
     const title = state.title.trim()
-    const counts = `✓ ${done}/${state.items.length} · ✎ ${state.notes.length}`
+    const counts = `✓ ${done}/${state.items.length} · 📝 ${state.notes.length}`
     const withTitle = title ? `${title} · ${counts}` : counts
     header = title && textWidth(withTitle + indSuffix + mic) <= HEADER_MAX_UNITS ? withTitle : counts
     if (nPages > 1) {
-      const suffix = ` · ✎${state.notesPage + 1}/${nPages}`
+      const suffix = ` · 📝${state.notesPage + 1}/${nPages}`
       if (textWidth(header + suffix + indSuffix + mic) <= HEADER_MAX_UNITS) header += suffix
     }
   }
@@ -513,7 +579,16 @@ function buildGlassView(): GlassView | null {
 
   const hasItems = state.items.length > 0
   const hasNotes = state.notes.length > 0
-  if (!state.visible || (!hasItems && !hasNotes)) return null
+  if (!state.visible) return null
+  if (!hasItems && !hasNotes) {
+    // v1.4.0 — 내용이 다 비어도 안경이 꺼진 것처럼 보이지 않도록 대기 보드를 띄운다.
+    // ("화면 숨겨"로 state.visible=false 일 때 만 render([]) 로 완전히 지운다.)
+    const flash = voiceFlashHeader()
+    const header = flash || fitLine(`피클 G2 · ${dictateBadge()}`)
+    const rows: ViewRow[] = [{text: fitLine(IDLE_LINE)}]
+    const idleInfo = scrollInfoFor(rows.length, viewport, 0)
+    return {kind: "board", header, rows, viewport, info: idleInfo}
+  }
   const rows = buildBoardRows()
   const info = scrollInfoFor(rows.length, viewport, scrollRow)
   return {kind: "board", header: buildBoardHeader(info), rows, viewport, info}
@@ -740,6 +815,7 @@ async function persist(): Promise<void> {
     delete save.doc
     delete save.scroll
     delete save.voice
+    delete save.voiceFiltered
     delete save.cowDbError
     await s.storage.set(STORAGE_KEY, JSON.stringify(save))
   } catch (err) {
@@ -936,6 +1012,7 @@ function setItemsFromParsed(
   // v1.2.0: a freshly pushed list/notification takes the screen back from a doc/history overlay.
   state.doc = null
   state.history = null
+  clearVoiceFlash()
   resetScroll()
   retryCount = 0
 }
@@ -1041,6 +1118,10 @@ function appendNote(text: string): DictationNote | null {
   if (state.notes.length > MAX_NOTES) state.notes = state.notes.slice(state.notes.length - MAX_NOTES)
   // Auto-scroll: every new line snaps the glasses back to the newest window.
   state.notesPage = 0
+  // v1.4.0 — a stored line clears the stale "filtered" hint and any listening flash
+  // (the caller renders right after, showing the new 📝 line at the bottom).
+  state.voiceFiltered = null
+  clearVoiceFlash()
   if (!state.doc && !state.history) snapScrollToBottom()
   return note
 }
@@ -1061,39 +1142,22 @@ function voiceShareText(): string {
 }
 
 /**
- * v1.0.6 — after "새로 시작" the board is empty: flash a short confirmation on
- * the glasses (`durationMs: 2000`, auto-cleared by the host) so the user sees
- * at a glance that the screen was wiped.
+ * v1.4.0 — after "새로 시작" the board is empty but stays ON: the idle board
+ * shows immediately, with `✓ 화면 비움 · 새로 시작` in its header for 2 seconds
+ * (then the normal `피클 G2 · 🎙…` header returns on the same idle board).
  */
 async function flashClearedBoard(): Promise<void> {
   const s = session
   if (!s) return
+  clearVoiceFlash()
   if (!state.visible) {
     await renderGlasses(true)
     return
   }
-  updateLayout(s)
-  cancelScheduledRetry()
+  setVoiceFlash("✓ 화면 비움 · 새로 시작", "banner", 2000)
   retryCount = 0
-  const banner: RenderElement = {
-    type: "text",
-    id: BOARD_ID,
-    box: {x: BOARD_BOX_X, y: 0, w: canvasW - BOARD_BOX_X * 2, h: canvasH},
-    text: "✓ 화면 비움 · 새로 시작",
-    style: {breakMode: "word", overflow: "ellipsis", maxLines: 1},
-  }
-  try {
-    const result = await s.display.render([banner], {durationMs: 2000})
-    // The board state is now empty → record as cleared (the banner auto-clears).
-    recordDisplayResult(result, true)
-    displayToken = result.displayToken
-    if (result.status === "blocked") scheduleRetry()
-  } catch (err) {
-    console.warn("[pickle-g2] display.render(cleared banner) failed", err)
-    recordDisplayResult(null, true, err)
-    scheduleRetry()
-  }
-  pushState()
+  cancelScheduledRetry()
+  await renderGlasses(true)
 }
 
 function deleteLastNote(): boolean {
@@ -1179,6 +1243,7 @@ async function showCowHistory(number: string, farm?: string | null): Promise<voi
   state.doc = null
   state.visible = true
   retryCount = 0
+  clearVoiceFlash()
   resetScroll()
   await sync()
 }
@@ -1206,6 +1271,7 @@ async function showDoc(text: string, title?: string): Promise<void> {
   state.history = null
   state.visible = true
   retryCount = 0
+  clearVoiceFlash()
   resetScroll()
   await sync()
 }
@@ -1443,7 +1509,7 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
       // Completion also leaves the line in the dictated record (받아쓰기 ON일 때만).
       const text = normalizeDictation(spoken)
       const note = text ? appendNote(text) : null
-      if (note) parts.push(`✎ ${shortLabel(note.text)}`)
+      if (note) parts.push(`📝 ${shortLabel(note.text)}`)
     }
     // "취소/해제": uncheck only — never stored as a note.
     state.lastVoice = parts.join(" · ").slice(0, 120)
@@ -1461,7 +1527,15 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   // ── 3) Field dictation (filtered) (+ auto-check a checklist number) ────
   if (!state.settings.dictateEnabled) return
   const text = filterDictation(spoken, state.settings.dictateFilter)
-  if (!text) return
+  if (!text) {
+    // v1.4.0 — 잡담 필터로 걸러졌음을 안경 머리글에 3초 보여 준다 (마이크는 살아 있음).
+    const label = shortLabel(spoken)
+    state.voiceFiltered = {text: label, at: Date.now()}
+    state.lastVoice = `🎙 필터됨: ${label} — 잡담 필터(${dictateFilterLabel(state.settings.dictateFilter)}) · 폰에서 "전부 받아쓰기"로 바꿀 수 있어요`
+    setVoiceFlash(label, "filtered", VOICE_FLASH_FILTERED_MS)
+    await renderGlasses(true)
+    return
+  }
   const note = appendNote(text)
   if (!note) return
 
@@ -1481,8 +1555,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
 }
 
 function dictateFilterLabel(f: DictateFilter): string {
-  if (f === "smart") return "개체·축산 자동"
-  if (f === "all") return "전부 받아씀"
+  if (f === "smart") return "목적·업무 명령만(자동)"
+  if (f === "all") return "전부 받아쓰기"
   return '호출어 "기록/메모"'
 }
 
@@ -1521,10 +1595,12 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
     if (spoken) voiceLastText = spoken
     voiceLastFinal = !!data && data.isFinal !== false
     if (data && data.isFinal === false) {
-      // v1.3.0 — interim: show it softly on the phone, never act on it.
+      // v1.3.0 — interim: shown softly on the phone, never acted on.
+      // v1.4.0 — 안경 머리글에도 `🎙 {듣는 중인 문구}`를 바로 4초 보여 준다.
       if (spoken && state.settings.voiceControl) {
         state.lastVoice = `🎙 듣는 중: ${shortLabel(spoken)}`
-        pushState()
+        setVoiceFlash(spoken, "interim", VOICE_FLASH_INTERIM_MS)
+        void renderGlasses(true)
       }
       return
     }
@@ -1889,6 +1965,7 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   updateLayout(s)
   cancelScrollTimer()
   cancelScheduledRetry()
+  clearVoiceFlash()
   scrollRow = 0
   scrollHold = false
   scrollPausedByBlock = false
@@ -1995,8 +2072,16 @@ export async function scrollTickForTest(): Promise<void> {
   await onScrollTick()
 }
 
-/** Test hook: stop every pending timer (scroll / retry) so the process can exit. */
+/** Test hook (v1.4.0): end the voice header flash right now, as its timer would. */
+export async function expireVoiceFlashForTest(): Promise<void> {
+  clearVoiceFlash()
+  await renderGlasses(true)
+}
+
+/** Test hook: stop every pending timer (scroll / retry / voice flash) so the process can exit. */
 export function stopTimersForTest(): void {
   cancelScrollTimer()
   cancelScheduledRetry()
+  cancelVoiceFlashTimer()
+  voiceFlash = null
 }
