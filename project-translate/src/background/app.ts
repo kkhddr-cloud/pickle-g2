@@ -44,8 +44,12 @@ import type {
 } from "../shared/channels"
 import {
   LINE_MAX_UNITS,
+  MAX_SCREEN_ROWS,
   SCROLL_INTERVAL_MS,
+  clampHostCapacity,
+  normalizeScreenRows,
   normalizeScrollSpeed,
+  resolveScreenRows,
   scrollInfoFor,
   scrollMaxRow,
   wrapText,
@@ -54,8 +58,16 @@ import {
 
 const STORAGE_KEY = "pickleTranslate.state.v1"
 const MAX_HISTORY = 100
-/** v1.2.0 — rows visible on the glasses at once (G2 text fits about 4–5 rows). */
-const GLASS_VIEW_ROWS = 4
+/**
+ * v1.3.0 — 한 화면 줄 수 최대화: the full canvas height is used and the row
+ * count is not capped at 4 any more. Host `textLayout.tr.capacity` is used when
+ * the host reports it; otherwise the G2 default is 7 rows in total (a `[w/n]`
+ * progress row takes the first row while scrolling → 6 content rows).
+ */
+/** Row limit sent on the one-shot capacity probe (never clips the real frame). */
+const CAPACITY_PROBE_MAX_LINES = MAX_SCREEN_ROWS
+/** Full-height text box with a near-zero side margin (same as 체크리스트). */
+const BOARD_BOX_X = 2
 /** Recent finalized sentences kept on the glasses (previous context + current). */
 const GLASS_BLOCKS = 4
 
@@ -76,9 +88,11 @@ const DEFAULT_SETTINGS: Settings = {
   showOriginal: true,
   paused: false,
   keepEnglishRaw: false,
-  // v1.2.0: 4줄을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
+  // v1.2.0: 한 화면을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
   autoScroll: true,
   scrollSpeed: "normal",
+  // v1.3.0: host capacity / 7 total rows by default; phone can pin 5/6/7/8.
+  screenRows: "auto",
 }
 
 /** Settings code → canonical BCP-47 tag the SDK validates and the cloud streams on. */
@@ -128,6 +142,12 @@ let stateReady: Promise<void> = Promise.resolve()
 // Layout (raw device px). Even Realities G2 = 576 x 288.
 let canvasW = 576
 let canvasH = 288
+
+// v1.3.0 — host-reported text capacity (textLayout.tr.capacity) for the current
+// box/canvas. Probed once per canvas/connection; null = use fallback 7 rows.
+let hostCapacity: number | null = null
+let capacityProbed = false
+let canvasSig = ""
 
 let retryCount = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
@@ -185,6 +205,20 @@ function updateLayout(s: TypedMiniappSession<Channels>): void {
   const d = s.capabilities?.display
   canvasW = Number(d?.width) || Number(d?.resolution?.width) || 576
   canvasH = Number(d?.height) || Number(d?.resolution?.height) || 288
+  const sig = `${canvasW}x${canvasH}`
+  if (sig !== canvasSig) {
+    canvasSig = sig
+    hostCapacity = null
+    capacityProbed = false
+  }
+}
+
+/** Row count the host reported for our text element (textLayout[id].capacity). */
+function readHostCapacity(result: RenderResult | null, id: string): number | null {
+  const layout = result?.textLayout
+  if (!layout || typeof layout !== "object") return null
+  const entry = layout[id] || layout["text[0]"]
+  return entry ? clampHostCapacity(entry.capacity) : null
 }
 
 /** Glasses typography from the canvas size: rows that fit and the row width budget. */
@@ -198,8 +232,9 @@ interface TextMetrics {
 function textMetrics(): TextMetrics {
   const fontPx = Math.max(12, Math.round(canvasH * 0.105)) // 30 on 288
   const rowPx = Math.round(fontPx * 1.22) // 37 on 288
-  const maxRows = Math.max(2, Math.floor((canvasH - 12) / rowPx)) // 7 on 288
-  // v1.2.0: 54 units per row (Korean 27자 · ASCII 54자 · 혼합 35~45자) — 공용 scroll.ts 와 동일.
+  // v1.3.0: the full canvas height is used (no top/bottom margin) → 7 rows on 288.
+  const maxRows = Math.max(2, Math.floor(canvasH / rowPx))
+  // 54 units per row (Korean 27자 · ASCII 54자 · 혼합 35~45자) — 공용 scroll.ts 와 동일.
   return {maxUnits: LINE_MAX_UNITS, maxRows, fontPx}
 }
 
@@ -348,7 +383,8 @@ function finalizeView(rows: string[], currentStart: number, viewportMax: number)
 function composeGlassView(): GlassView {
   const m = textMetrics()
   const maxUnits = m.maxUnits
-  const viewportMax = Math.max(2, Math.min(GLASS_VIEW_ROWS, m.maxRows))
+  // v1.3.0 — total rows on the glasses (progress row included when scrolling).
+  const viewportMax = resolveScreenRows(state.settings.screenRows, hostCapacity, m.maxRows)
   const showOriginal = state.settings.showOriginal
   const hasLive = state.liveLine !== "" || state.liveOriginal !== ""
   const hist = state.history
@@ -487,12 +523,22 @@ async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {})
   const view = composeGlassView()
   scrollRow = view.info.row
   const shown = view.shown.length > 0 ? view.shown : [""]
+  // v1.3.0 — the first frame on this canvas asks the host for the box's real
+  // text capacity (includeTextLayout → textLayout.tr.capacity) with an
+  // unbounded line limit, then immediately redraws the real frame
+  // (maxLines = shown.length) using that capacity for the row count.
+  const probing = !capacityProbed && !scrollTick
   const board: RenderElement = {
     type: "text",
     id: TEXT_ID,
-    box: {x: 4, y: 6, w: canvasW - 8, h: canvasH - 12},
+    box: {x: BOARD_BOX_X, y: 0, w: canvasW - BOARD_BOX_X * 2, h: canvasH},
     text: shown.join("\n"),
-    style: {textWindow: "start", breakMode: "word", overflow: "ellipsis", maxLines: shown.length},
+    style: {
+      textWindow: "start",
+      breakMode: "word",
+      overflow: "ellipsis",
+      maxLines: probing ? CAPACITY_PROBE_MAX_LINES : shown.length,
+    },
   }
 
   // Timer ticks update only while our frame is still the current one; on hosts
@@ -500,8 +546,10 @@ async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {})
   // display back from another app.
   const withToken = scrollTick && !!displayToken
   try {
-    const result = withToken ? await s.display.render([board], {ifDisplayToken: displayToken}) : await s.display.render([board])
-    recordDisplayResult(result, false)
+    const result = withToken
+      ? await s.display.render([board], {ifDisplayToken: displayToken})
+      : await s.display.render([board], probing ? {includeTextLayout: true} : {})
+    if (!probing) recordDisplayResult(result, false)
     if (result.status === "blocked") {
       if (withToken) {
         displayToken = undefined
@@ -512,10 +560,19 @@ async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {})
       }
       // Another miniapp owns the display right now — try again shortly.
       scheduleRetry()
+      if (probing) recordDisplayResult(result, false)
     } else {
       retryCount = 0
       cancelScheduledRetry()
       displayToken = result.displayToken
+      if (probing) {
+        capacityProbed = true
+        const cap = readHostCapacity(result, TEXT_ID)
+        if (cap !== null) hostCapacity = cap
+        // Redraw at once with the real capacity and maxLines = shown.length.
+        await renderGlasses(notifyUi)
+        return
+      }
     }
   } catch (err) {
     console.warn("[pickle-translate] display.render failed", err)
@@ -585,6 +642,7 @@ function sanitizeSettings(value: unknown): Settings {
     keepEnglishRaw: typeof v.keepEnglishRaw === "boolean" ? v.keepEnglishRaw : DEFAULT_SETTINGS.keepEnglishRaw,
     autoScroll: typeof v.autoScroll === "boolean" ? v.autoScroll : DEFAULT_SETTINGS.autoScroll,
     scrollSpeed: normalizeScrollSpeed(v.scrollSpeed),
+    screenRows: normalizeScreenRows(v.screenRows),
   }
 }
 
@@ -1302,6 +1360,8 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     retryCount = 0
     cancelScheduledRetry()
     updateLayout(s)
+    // v1.3.0 — a tap on the status badge re-asks the host for its text capacity.
+    capacityProbed = false
     return sync()
   })
 
@@ -1326,6 +1386,9 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   scrollHold = false
   scrollPausedByBlock = false
   displayToken = undefined
+  // v1.3.0 — a fresh session re-asks the host for its text capacity.
+  hostCapacity = null
+  capacityProbed = false
 
   // Register UI handlers before any await, as the SDK advises.
   registerUi(s)
@@ -1353,6 +1416,8 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // whenever they change, re-layout and re-render.
   s.on("capabilities", () => {
     updateLayout(s)
+    // v1.3.0 — re-probe the host's text capacity for the new display shape.
+    capacityProbed = false
     void stateReady.then(() => renderGlasses())
   })
 

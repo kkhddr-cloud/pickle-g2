@@ -1,11 +1,17 @@
 import {useEffect, useRef, useState} from "react"
-import type {AppState, ScrollSpeed, Settings, SourceLang, TargetLang} from "../shared/channels"
+import type {AppState, ScreenRows, ScrollSpeed, Settings, SourceLang, TargetLang} from "../shared/channels"
+import {SCREEN_ROWS_LABEL, SCREEN_ROWS_VALUES} from "../shared/scroll"
 
 const SPEED_OPTIONS: Array<{value: ScrollSpeed; label: string}> = [
   {value: "slow", label: "느리게 4초"},
   {value: "normal", label: "보통 2.5초"},
   {value: "fast", label: "빠르게 1.5초"},
 ]
+
+const SCREEN_OPTIONS: Array<{value: ScreenRows; label: string}> = SCREEN_ROWS_VALUES.map((v) => ({
+  value: v,
+  label: SCREEN_ROWS_LABEL[String(v)] || String(v),
+}))
 
 const SOURCE_OPTIONS: Array<{value: SourceLang; label: string}> = [
   {value: "auto", label: "자동 감지"},
@@ -127,9 +133,10 @@ export function App() {
     void run(mentra.request("rerender", {}))
   }
 
-  // v1.2.0 — glasses auto-scroll
+  // v1.2.0 — glasses auto-scroll; v1.3.0 — 한 화면 줄 수
   const autoScrollOn = settings.autoScroll !== false
   const scrollSpeed: ScrollSpeed = settings.scrollSpeed || "normal"
+  const screenRows: ScreenRows = settings.screenRows || "auto"
   const stepScroll = (delta: number): void => {
     void run(mentra.request("scrollStep", {delta}))
   }
@@ -223,8 +230,8 @@ export function App() {
           <span className="muted small">
             {s.scroll
               ? s.scroll.overflow
-                ? `안경 [${s.scroll.window}/${s.scroll.windows}] · ${s.scroll.rows}줄을 3줄씩`
-                : `안경 1/1 · ${s.scroll.rows}줄 (한 화면에 다 보임)`
+                ? `안경 [${s.scroll.window}/${s.scroll.windows}] · ${s.scroll.rows}줄을 ${s.scroll.viewport}줄씩 (한 화면 ${s.scroll.viewport + 1}줄)`
+                : `안경 1/1 · ${s.scroll.rows}줄 (한 화면에 다 보임 · 최대 ${s.scroll.viewport}줄)`
               : "안경에 표시할 내용 없음"}
           </span>
         </div>
@@ -237,6 +244,20 @@ export function App() {
           >
             {autoScrollOn ? "🖱 자동 스크롤 ON" : "⏸ 자동 스크롤 OFF"}
           </button>
+        </div>
+        <div className="lang-chips" role="group" aria-label="한 화면 줄 수">
+          <span className="muted small">한 화면 줄 수</span>
+          {SCREEN_OPTIONS.map((o) => (
+            <button
+              key={String(o.value)}
+              type="button"
+              className={`fchip ${screenRows === o.value ? "on" : ""}`}
+              aria-pressed={screenRows === o.value}
+              onClick={() => updateSettings({screenRows: o.value})}
+            >
+              {o.label}
+            </button>
+          ))}
         </div>
         <div className="lang-chips" role="group" aria-label="스크롤 속도">
           {SPEED_OPTIONS.map((o) => (
@@ -267,8 +288,10 @@ export function App() {
           </pre>
         ) : null}
         <p className="muted small">
-          번역·원문이 4줄을 넘으면 안경이 <b>한 줄씩 자동으로 스크롤</b>하며 전체 문장을 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로
-          순환). 새 문장이 시작되면 그 문장 첫 줄로 바로 이동합니다.
+          한 화면을 세로 전체(288px)로 꽉 채워 <b>기본 7줄</b> — 호스트가 실제 줄 수를 알려 주면 그 최대치를 쓰고, 폰에서{" "}
+          <b>자동(최대) / 5줄 / 6줄 / 7줄 / 8줄</b>로 바로 조절할 수 있습니다. 번역·원문이 한 화면을 넘으면 안경이{" "}
+          <b>한 줄씩 자동으로 스크롤</b>하며 전체 문장을 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로 순환). 새 문장이
+          시작되면 그 문장 첫 줄로 바로 이동합니다.
         </p>
       </section>
 
@@ -364,10 +387,10 @@ export function App() {
 
       {/* ── 4) 안경 화면 도움말 ───────────────────────────────── */}
       <section className="card help">
-        <h2>안경 화면 (자동 스크롤 — v1.2.0)</h2>
+        <h2>안경 화면 (자동 스크롤 — v1.3.0)</h2>
         <ul>
           <li>최근 문장(직전 문장 + 지금 듣는/마지막 문장)을 안경 폭에 맞춰 줄바꿈해 보여 줍니다.</li>
-          <li>4줄을 넘으면 첫 줄에 <b>[2/5]</b> 진행 표시가 붙고, 나팸지 3줄씩 한 줄씩 <b>자동 스크롤</b>하며 전체 문장을 순서대로 보여 줍니다 (기본 2.5초 · 폰에서 느리게 4초 / 보통 2.5초 / 빠르게 1.5초 및 ON/OFF).</li>
+          <li>한 화면에 기본 <b>7줄</b>(호스트가 알려 주는 최대치 또는 폰에서 고른 5~8줄) — 한 화면을 넘으면 첫 줄에 <b>[2/5]</b> 진행 표시가 붙고, 나머지 6줄씩 한 줄씩 <b>자동 스크롤</b>하며 전체 문장을 순서대로 보여 줍니다 (기본 2.5초 · 폰에서 느리게 4초 / 보통 2.5초 / 빠르게 1.5초 및 ON/OFF).</li>
           <li>
             원문 함께 보기가 켜져 있으면 <b>원문</b> 아래에 <b>→ 번역</b> 줄이 붙습니다.
           </li>

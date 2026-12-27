@@ -49,7 +49,7 @@ function board(fake: Fake) {
   const el = frame[0] as El
   assert.equal(el.type, "text")
   assert.equal(el.id, "tr")
-  assert.deepEqual(el.box, {x: 4, y: 6, w: 568, h: 276}, "v1.2.0: board box uses the wider row (4px side margins)")
+  assert.deepEqual(el.box, {x: 2, y: 0, w: 572, h: 288}, "v1.3.0: board box fills the full canvas height (2px side margins)")
   assert.equal(el.style?.textWindow, "start", "v1.2.0: rows are our own window top-down")
   assert.equal(el.style?.breakMode, "word")
   const lines = el.text.split("\n")
@@ -174,7 +174,17 @@ async function main() {
   await tick(fake)
 
   // ── A) Startup ───────────────────────────────────────────────────────────
-  assert.equal(renderCalls(fake).length, 1, "initial render")
+  assert.equal(renderCalls(fake).length, 2, "v1.3.0: startup = capacity probe frame + final frame")
+  assert.equal(
+    (renderCalls(fake)[0][1] as {includeTextLayout?: boolean} | undefined)?.includeTextLayout,
+    true,
+    "v1.3.0: the first frame asks the host for its text capacity (includeTextLayout)",
+  )
+  assert.equal(
+    ((renderCalls(fake)[0][0] as El[])[0]?.style?.maxLines),
+    16,
+    "probe frame uses the unbounded probe line limit",
+  )
   assert.deepEqual(board(fake).lines, ["🎧 듣는 중… 자동 → 한국어"], "idle placeholder on the glasses")
 
   let st = await stateOf(fake)
@@ -188,8 +198,9 @@ async function main() {
       keepEnglishRaw: false,
       autoScroll: true,
       scrollSpeed: "normal",
+      screenRows: "auto",
     },
-    "defaults (v1.2.0: auto-scroll on · normal 2.5s)",
+    "defaults (v1.3.0: auto-scroll on · 7 rows by default)",
   )
   // The middle sections drive scroll steps explicitly; real timers stay off.
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: false}})) as AppState
@@ -209,11 +220,12 @@ async function main() {
   assert.equal(activeTo, 1)
   assert.equal(active(), 1, "exactly one live subscription")
 
-  // Capabilities arrive late → the app re-renders on its own.
+  // Capabilities arrive late → the app re-renders on its own (v1.3.0: it also
+  // re-probes the host text capacity → probe frame + final frame).
   let rendersBefore = renderCalls(fake).length
   setCapabilities(fake, G2_CAPS)
   await tick(fake)
-  assert.equal(renderCalls(fake).length, rendersBefore + 1, "capabilities event triggers re-render")
+  assert.equal(renderCalls(fake).length, rendersBefore + 2, "capabilities event triggers a capacity probe + final re-render")
   st = await stateOf(fake)
   assert.equal(st.displayDiag?.ready, true)
   assert.equal(st.displayDiag?.width, 576)
@@ -292,8 +304,9 @@ async function main() {
   await tick(fake)
   st = await stateOf(fake)
   assert.equal(st.settings.showOriginal, true)
-  assert.equal(board(fake).lines.length, 4, "originals back: 5 rows → [3/3] + 3-row window on one screen")
-  assert.equal(board(fake).lines[0], "[3/3]", "progress indicator while scrolling")
+  assert.equal(board(fake).lines.length, 5, "v1.3.0: originals back — 5 rows fit one 7-row screen (no scroll)")
+  assert.equal(board(fake).lines[0], "Hello, where are you going?", "no progress indicator while everything fits")
+  assert.equal((await stateOf(fake)).scroll?.overflow, false, "5 rows ≤ 7 → no overflow")
 
   // long_press → pause: subscription torn down, pause row shown, events ignored.
   fake.emit(fake.session.input.onTouch, {kind: "long_press"})
@@ -393,18 +406,18 @@ async function main() {
   const longOrig =
     "The quick brown fox jumps over the lazy dog near the river bank every single morning before breakfast"
   const longTr =
-    "빠른 갈색 여우가 아침 식사 전에 매일 아침 강둑 근처에서 게으른 개를 뛰어넘습니다 그리고 다시 집으로 돌아옵니다"
+    "빠른 갈색 여우가 아침 식사 전에 매일 아침 강둑 근처에서 게으른 개를 뛰어넘습니다 그리고 다시 집으로 돌아옵니다 그리고 저녁에는 가족과 함께 공원 산책을 하며 하루를 마무리합니다 다음 날도 같은 시간에 다시 만나기로 약속했습니다 그리고 따뜻한 커피 한 잔을 마시며 하루를 시작합니다"
   await emitTo(tr(longTr, {originalText: longOrig}))
   lines = board(fake).lines
-  assert.equal(lines.length, 4, "v1.2.0: one screen = [w/n] + 3 content rows")
+  assert.equal(lines.length, 7, "v1.3.0: one screen = [w/n] + 6 content rows")
   assert.match(lines[0] || "", /^\[\d+\/\d+\]$/, "progress indicator on the first row")
   const scrollRows = lines.slice(1)
   assert.ok(scrollRows.every((l) => em(l) <= LINE_MAX_UNITS + 1e-9), "v1.2.0: wrapped rows fill up to 54 units (Korean 27자) and never exceed it")
   st = await stateOf(fake)
-  assert.ok((st.scroll?.rows || 0) > 4, "a long sentence wraps across more rows than one screen")
+  assert.ok((st.scroll?.rows || 0) > 6, "a long sentence wraps across more rows than one screen")
   assert.ok(st.scroll?.overflow, "overflow → auto-scroll windows")
   assert.equal(st.scroll?.window, (st.scroll?.row || 0) + 1, "window number follows the row")
-  assert.equal(st.scroll?.visible.length, 3, "3 content rows visible")
+  assert.equal(st.scroll?.visible.length, 6, "6 content rows visible")
   assert.equal(lines[1], st.scroll?.visible[0], "first window starts at the sentence's first row")
 
   // Auto-scroll off: the window stays at the first row of the sentence.
@@ -450,7 +463,7 @@ async function main() {
   const allRows = seen.size
   assert.equal(allRows, st.scroll?.rows, "every wrapped row is shown across the windows")
   assert.ok([...seen].some((l) => l.startsWith("→")), "translation rows carry the arrow")
-  assert.ok([...seen].some((l) => l.endsWith("돌아옵니다")), "the end of the long translation is shown too")
+  assert.ok([...seen].some((l) => l.endsWith("시작합니다")), "the end of the long translation is shown too")
   await scrollTickForTest()
   st = await stateOf(fake)
   assert.equal(st.scroll?.window, 1, "back at the top after the full walk")
@@ -468,8 +481,8 @@ async function main() {
     await emitTo(tr(`새 문장 ${i}입니다`, {originalText: `New sentence number ${i}`}))
   }
   lines = board(fake).lines
-  assert.equal(lines.length, 4, "4 short blocks (8 rows) → [w/n] + 3-row window")
-  assert.match(lines[0] || "", /^\[6\/6\]$/, "snapped to the newest block (last window)")
+  assert.equal(lines.length, 7, "v1.3.0: 4 short blocks (8 rows) → [w/n] + 6-row window")
+  assert.match(lines[0] || "", /^\[3\/3\]$/, "snapped to the newest block (last window: 8 rows / 6-row window = 3)")
   assert.equal(lines[lines.length - 1], "→ 새 문장 4입니다", "newest translation is the bottom row")
   assert.equal(lines[lines.length - 2], "New sentence number 4", "its original sits right above")
   assert.equal(lines.some((l) => l.includes("fox")), false, "old sentences scroll off the glasses")
@@ -478,13 +491,13 @@ async function main() {
 
   // Real timer: fast = 1.5s per row (the same path the glasses use).
   st = (await fake.request("scrollStep", {delta: -1})) as AppState
-  assert.equal(st.scroll?.window, 5, "manual step back to window 5")
+  assert.equal(st.scroll?.window, 2, "manual step back to window 2")
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: true, scrollSpeed: "fast"}})) as AppState
-  assert.equal(st.scroll?.window, 5, "toggling auto-scroll keeps the reading position")
+  assert.equal(st.scroll?.window, 2, "toggling auto-scroll keeps the reading position")
   await sleep(1650)
   await tick(fake)
   st = await stateOf(fake)
-  assert.equal(st.scroll?.window, 6, "1.5s later the timer slid one row")
+  assert.equal(st.scroll?.window, 3, "1.5s later the timer slid one row")
 
   // Leave auto-scroll off + timers stopped for the remaining sections.
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: false, scrollSpeed: "normal"}})) as AppState
@@ -802,8 +815,63 @@ async function main() {
   assert.equal(st.history[9]?.translated, "천만에요")
   assert.equal(st.lastSource, "translation", "badge returns to 번역 스트림")
 
+  // ── I) v1.3.0 한 화면 줄 수 설정 + 호스트 capacity 추적 ──────────────
+  const fake4 = fakeSession<Channels>()
+  fake4.connect(true, "Even Realities G2")
+  await startMiniapp(fake4.session)
+  await tick(fake4)
+  setCapabilities(fake4, G2_CAPS)
+  await tick(fake4)
+  await fake4.request("clearHistory", {})
+  let s4 = (await fake4.request("getState", {})) as AppState
+  s4 = (await fake4.request("setSettings", {settings: {...s4.settings, autoScroll: false, scrollSpeed: "normal", showOriginal: true, screenRows: "auto"}})) as AppState
+  await tick(fake4)
+  const emit4 = async (data: TranslationData): Promise<void> => {
+    fake4.emit(fake4.session.translation.to, data)
+    await tick(fake4)
+  }
+  for (let i = 1; i <= 4; i++) await emit4(tr(`새 문장 ${i}입니다`, {originalText: `New sentence number ${i}`}))
+  let l4 = board(fake4).lines
+  assert.equal(l4.length, 7, "v1.3.0 default auto: 8 rows → [w/n] + 6 content rows")
+  assert.match(l4[0] || "", /^\[\d+\/\d+\]$/, "progress row on top while scrolling")
+  s4 = await stateOf(fake4)
+  assert.equal(s4.scroll?.viewport, 6, "auto default → 7 total rows = 1 progress + 6 content")
+  assert.equal(s4.scroll?.windows, 3, "8 rows / 6-row window = 3 windows")
+
+  // Phone pins 5줄 → 4 content rows; 8줄 → 7 content rows.
+  s4 = (await fake4.request("setSettings", {settings: {...s4.settings, screenRows: 5}})) as AppState
+  l4 = board(fake4).lines
+  assert.equal(l4.length, 5, "5줄 setting → [w/n] + 4 content rows")
+  assert.equal(s4.scroll?.viewport, 4, "5 total rows → 4 content rows")
+  s4 = (await fake4.request("setSettings", {settings: {...s4.settings, screenRows: 8}})) as AppState
+  l4 = board(fake4).lines
+  assert.equal(l4.length, 8, "8줄 setting → all 8 rows fit one screen (no [w/n])")
+  assert.equal(s4.scroll?.overflow, false, "8 rows = 8 total → fits without scrolling")
+  assert.equal(s4.scroll?.viewport, 8, "8 total rows → 8 content rows while everything fits")
+
+  // Host textLayout capacity (자동 = 최대): capacity 5 → 4 content rows.
+  fake4.answer(fake4.session.display.render, async (_els: unknown, opts?: {includeTextLayout?: boolean}) => {
+    if (opts?.includeTextLayout) {
+      return {status: "displayed", textLayout: {tr: {lines: [], lineStarts: [], capacity: 5, truncated: false}}}
+    }
+    return {status: "displayed"}
+  })
+  s4 = (await fake4.request("setSettings", {settings: {...s4.settings, screenRows: "auto"}})) as AppState
+  const rendersBefore4 = fake4.calls.filter((c) => c.api === "display.render").length
+  s4 = (await fake4.request("rerender", {})) as AppState
+  const probe4 = fake4.calls.filter((c) => c.api === "display.render")[rendersBefore4]
+  assert.equal(
+    (probe4?.args[1] as {includeTextLayout?: boolean} | undefined)?.includeTextLayout,
+    true,
+    "v1.3.0: capacity probe asks includeTextLayout: true",
+  )
+  l4 = board(fake4).lines
+  assert.equal(l4.length, 5, "host capacity 5 → [w/n] + 4 content rows")
+  assert.equal(s4.scroll?.viewport, 4, "viewport follows the host capacity")
+  stopTimersForTest()
+
   globalThis.fetch = realFetch
-  console.log("✓ pickle_translate smoke test passed")
+  console.log("✓ pickle_translate smoke test passed (v1.3.0: 7-row default, host capacity, screen rows 5~8)")
 }
 
 await main()

@@ -5,9 +5,9 @@
 
 import type {Rpc} from "@mentra/miniapp/ui"
 import type {CowDb, CowRecord} from "./cowdb"
-import type {ScrollInfo, ScrollSpeed} from "./scroll"
+import type {ScrollInfo, ScreenRows, ScrollSpeed} from "./scroll"
 
-export type {CowDb, CowRecord, ScrollInfo, ScrollSpeed}
+export type {CowDb, CowRecord, ScrollInfo, ScreenRows, ScrollSpeed}
 
 export interface ChecklistItem {
   id: string
@@ -62,6 +62,30 @@ export interface Settings {
   autoScroll: boolean
   /** v1.2.0: scroll speed — slow 4s / normal 2.5s / fast 1.5s per row. */
   scrollSpeed: ScrollSpeed
+  /** v1.3.0: 한 화면 줄 수 — "auto" (host capacity / 7) or fixed 5/6/7/8 total rows. */
+  screenRows: ScreenRows
+  /** v1.3.0: mic stream — "ko" = forLanguage("ko-KR") first, "auto" = transcription.on() first. */
+  voiceLang: "ko" | "auto"
+}
+
+/** Subscribed transcription stream mode: "ko-KR" = forLanguage, "auto" = on(). */
+export type VoiceMode = "ko-KR" | "auto" | ""
+
+/** v1.3.0 — live voice-mic diagnostics shown on the phone (구독 상태 · 마지막 수신). */
+export interface VoiceDiagnostics {
+  /** Which stream is subscribed: "ko-KR" (forLanguage) or "auto" (on()). */
+  mode: VoiceMode
+  /** subscribed = listener held; failed = registration threw; off = voiceControl off. */
+  state: "subscribed" | "failed" | "off"
+  subscribed: boolean
+  /** Last transcription event received (interim or final), ms epoch. */
+  lastAt?: number
+  /** Last recognized raw text (interim or final). */
+  lastText?: string
+  /** True when the last event was a final utterance. */
+  lastFinal?: boolean
+  /** Last subscription error message, if any. */
+  error?: string
 }
 
 /** v1.2.0 — long text / Pickle answer pinned on the glasses (transient overlay). */
@@ -160,6 +184,8 @@ export interface AppState {
   doc?: DocView | null
   /** v1.2.0 — current glasses scroll window (computed, not persisted). */
   scroll?: ScrollState | null
+  /** v1.3.0 — voice mic subscription status + last received text/time (computed, not persisted). */
+  voice?: VoiceDiagnostics | null
 }
 
 export interface Channels {

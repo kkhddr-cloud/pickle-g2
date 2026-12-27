@@ -5,6 +5,11 @@
  *   of LINE_MAX_UNITS = 54 → Korean-only ≈ 27 chars, English/numbers ≈ 54,
  *   mixed text ≈ 35–45 chars — filling the glasses width without letting the
  *   host re-wrap a row into extra lines.
+ * v1.3.0 — 한 화면 줄 수 최대화: the canvas height (288px) is used in full and
+ *   the number of rows is no longer capped at 4. The host's real
+ *   `textLayout[id].capacity` (from render(..., {includeTextLayout:true})) is
+ *   used when it arrives; otherwise the G2 default is 7 rows total (1 header +
+ *   6 body rows). The phone can also pin 5/6/7/8 rows per screen.
  *
  * Runs in the background JSContext (bare JS engine — no DOM, no Node APIs),
  * so this file sticks to plain ECMAScript.
@@ -37,6 +42,61 @@ export const DEFAULT_SCROLL_SPEED: ScrollSpeed = "normal"
 
 export function normalizeScrollSpeed(value: unknown): ScrollSpeed {
   return value === "slow" || value === "normal" || value === "fast" ? value : DEFAULT_SCROLL_SPEED
+}
+
+/**
+ * v1.3.0 — 한 화면 줄 수 setting shown on the phone:
+ *   "auto" = host capacity when the host reports it, else the G2 maximum (7);
+ *   5 / 6 / 7 / 8 = total rows on the glasses (header / [w/n] row included).
+ */
+export type ScreenRows = "auto" | 5 | 6 | 7 | 8
+
+export const SCREEN_ROWS_VALUES: ScreenRows[] = ["auto", 5, 6, 7, 8]
+
+export const SCREEN_ROWS_LABEL: Record<string, string> = {
+  auto: "자동(최대)",
+  5: "5줄",
+  6: "6줄",
+  7: "7줄",
+  8: "8줄",
+}
+
+/** Default when the host does not report a capacity: G2 288px → 1 header + 6 body = 7 rows. */
+export const DEFAULT_TOTAL_ROWS = 7
+
+/** Upper bound for a host-reported capacity (defensive clamp). */
+export const MAX_SCREEN_ROWS = 16
+
+export function normalizeScreenRows(value: unknown): ScreenRows {
+  const n = typeof value === "string" && value !== "auto" ? Number(value) : value
+  if (n === 5 || n === 6 || n === 7 || n === 8) return n as ScreenRows
+  return "auto"
+}
+
+/** Valid host capacity (rows this text box can show) or null when unusable. */
+export function clampHostCapacity(value: unknown): number | null {
+  const n = typeof value === "number" ? value : Number(value)
+  if (!Number.isFinite(n) || n < 2) return null
+  return Math.min(MAX_SCREEN_ROWS, Math.floor(n))
+}
+
+/**
+ * Total rows shown on the glasses (header / progress row included).
+ *  - a numeric phone setting wins (user can shrink/grow by one row on the spot)
+ *  - "auto": host capacity when reported, otherwise `fallbackTotal` (7 on G2)
+ */
+export function resolveScreenRows(
+  setting: unknown,
+  hostCapacity: number | null | undefined,
+  fallbackTotal: number = DEFAULT_TOTAL_ROWS,
+): number {
+  const s = normalizeScreenRows(setting)
+  if (typeof s === "number") return s
+  const cap = clampHostCapacity(hostCapacity)
+  if (cap !== null) return cap
+  const f = Math.floor(Number(fallbackTotal))
+  if (!Number.isFinite(f) || f < 2) return DEFAULT_TOTAL_ROWS
+  return Math.min(MAX_SCREEN_ROWS, f)
 }
 
 /**

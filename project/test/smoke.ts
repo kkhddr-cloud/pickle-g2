@@ -23,6 +23,13 @@
  * down one row per interval (slow 4s / normal 2.5s / fast 1.5s) with a `[w/n]`
  * indicator, holding at the end then looping. Voice: 스크롤 멈춰/켜 · 다음 · 다시
  * 처음. 📄 긴 글/피클 답변 overlay (showDoc/closeDoc) + scrollStep RPC.
+ *
+ * v1.3.0: 한 화면 줄 수 최대화 — full-height board box (y=0, h=288), default 7
+ * total rows (1 header + 6 body) instead of 4, host textLayout.board.capacity
+ * when reported (auto), phone setting 자동(최대)/5/6/7/8줄. Voice: no
+ * transcription.configure() (it stalled the stream); forLanguage("ko-KR") first
+ * with on() fallback, voiceLang switch, 구독 상태 + 마지막 인식 diagnostics and
+ * interim 표시 (🎙 듣는 중).
  */
 
 import assert from "node:assert/strict"
@@ -62,11 +69,11 @@ function board(fake: Fake) {
   const el = frame[0] as {id?: string; type?: string; text: string; box: Record<string, number>; style?: Record<string, unknown>}
   assert.equal(el.type, "text")
   assert.equal(el.id, "board")
-  assert.deepEqual(el.box, {x: 4, y: 6, w: 568, h: 276}, "v1.2.0: board box uses the wider row (4px side margins)")
+  assert.deepEqual(el.box, {x: 2, y: 0, w: 572, h: 288}, "v1.3.0: board box fills the full canvas height (2px side margins)")
   assert.equal(el.style?.breakMode, "word")
   const lines = el.text.split("\n")
   assert.equal(el.style?.maxLines, lines.length, "maxLines matches the rows drawn (never clipped)")
-  assert.ok(lines.length <= 5, `v1.2.0: header + 4 body rows fits the glasses (got ${lines.length})`)
+  assert.ok(lines.length <= 8, `v1.3.0: 7 total rows by default, up to 8 when pinned on the phone (got ${lines.length})`)
   return {el, lines}
 }
 
@@ -121,6 +128,13 @@ async function main() {
   assert.equal(st.settings.dictateFilter, "trigger", "v1.0.5: default filter = trigger (wake word)")
   assert.equal(st.settings.autoScroll, true, "v1.2.0: auto-scroll on by default")
   assert.equal(st.settings.scrollSpeed, "normal", "v1.2.0: default scroll speed = normal (2.5s)")
+  assert.equal(st.settings.screenRows, "auto", "v1.3.0: 한 화면 줄 수 default = auto (host capacity / 7 rows)")
+  assert.equal(st.settings.voiceLang, "ko", "v1.3.0: voice stream default = Korean forLanguage('ko-KR')")
+  assert.equal(
+    fake.calls.filter((c) => c.api === "transcription.configure").length,
+    0,
+    "v1.3.0: transcription.configure() is not called (it stalled the mic stream)",
+  )
 
   // Capabilities arrive late → the app re-renders on its own.
   let rendersBefore = renderCalls(fake).length
@@ -199,17 +213,18 @@ async function main() {
   assert.equal(st.items[0]?.done, false, "double tap undo")
   assert.equal(board(fake).lines[1], "□ 여성일 체크리스트")
 
-  // 4) Long checklist only → pagination 6 per page; page rows taller than 4 wrap into a scroll window.
+  // 4) Long checklist only → pagination 6 per page; v1.3.0: one page = 6 body
+  //    rows + 1 header, all 7 rows fit one full-height screen (no scrolling).
   const long = Array.from({length: 10}, (_, i) => `0${100 + i} 항목${i + 1}`).join("\n")
   st = (await fake.request("setText", {text: long, title: "여성일"})) as AppState
   assert.equal(st.items.length, 10)
   assert.equal(st.pages, 2, "10 items / 6 per page = 2 pages (checklist only)")
   lines = board(fake).lines
-  assert.equal(lines.length, 5, "v1.2.0: header + 4-row window (6 items scroll by row)")
-  assert.equal(lines[0], "여성일 · ✓ 0/10 · ✎ 0 [1/3] · 🎙대기", "v1.2.0 wider row: title + counts + [1/3] indicator + mic all fit")
-  assert.equal(lines[4], "□ 0103 항목4", "first window = rows 0–3")
-  assert.equal(st.scroll?.overflow, true)
-  assert.equal(st.scroll?.windows, 3, "6 rows / 4-row window, 1 row per step = 3 windows")
+  assert.equal(lines.length, 7, "v1.3.0: header + 6 items on page 1 = 7 rows (one full screen)")
+  assert.equal(lines[0], "여성일 · ✓ 0/10 · ✎ 0 · 🎙대기", "header: title + counts + mic (no [w/n] while everything fits)")
+  assert.equal(lines[6], "□ 0105 항목6", "page 1 shows items 1–6 in one screen")
+  assert.equal(st.scroll?.overflow, false, "6 body rows fit the 7-row screen → no scrolling")
+  assert.equal(st.scroll?.windows, 1)
   assert.deepEqual(st.scroll?.visible, lines.slice(1), "phone preview = rows on the glasses")
 
   fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
@@ -247,11 +262,19 @@ async function main() {
   assert.equal(st.settings.dictateFilter, "all")
   assert.match(board(fake).lines[0], /🎙전체$/, "header badge switches to 전체")
 
-  // Interim (isFinal:false) transcripts are ignored.
+  // Interim (isFinal:false) transcripts are ignored — but shown softly on the phone
+  // and recorded in the voice diagnostics (마지막 인식).
   await hear(fake, "0612 완료", false)
   st = await stateOf(fake)
   assert.equal(st.items[0]?.done, false, "interim result ignored")
   assert.equal(st.notes.length, 0)
+  assert.match(st.lastVoice || "", /🎙 듣는 중: 0612 완료/, "v1.3.0: interim shows 🎙 듣는 중 on the phone")
+  assert.equal(st.voice?.subscribed, true, "v1.3.0: voice subscription reported as subscribed")
+  assert.equal(st.voice?.state, "subscribed")
+  assert.equal(st.voice?.mode, "ko-KR", "v1.3.0: subscribed with forLanguage('ko-KR') like the translate app")
+  assert.ok((st.voice?.lastAt || 0) > 0, "v1.3.0: last receive time recorded")
+  assert.equal(st.voice?.lastText, "0612 완료")
+  assert.equal(st.voice?.lastFinal, false, "interim is flagged as not final")
 
   // "0612 완료" → checks the item AND leaves the dictated line.
   await hear(fake, "0612 완료")
@@ -424,16 +447,16 @@ async function main() {
   )
   assert.ok((st.notes[0]?.ts || 0) > 0, "note carries a timestamp")
   assert.equal(st.pages, 1, "checklist empty")
-  assert.equal(st.notesPages, 2, "8 notes / 6 per window = 2 windows")
+  assert.equal(st.notesPages, 2, "8 notes / 6 per window = 2 windows (v1.3.0: 6 rows per window)")
   assert.equal(st.notesPage, 0, "newest window is shown")
   lines = board(fake).lines
-  assert.equal(lines.length, 5, "v1.2.0: header + 4-row window of the newest 6 notes")
-  assert.equal(lines[0], "✎ 8 · 1/2 [3/3] · 🎙전체", "header: notes · window · [last window] indicator · mic")
-  assert.equal(lines[1], "9020 임신", "snapped to the bottom: newest lines in view")
-  assert.equal(lines[4], "9050 수정", "latest line at the bottom")
-  assert.equal(st.scroll?.overflow, true)
+  assert.equal(lines.length, 7, "v1.3.0: header + newest 6 notes = 7 rows (one full screen)")
+  assert.equal(lines[0], "✎ 8 · 1/2 · 🎙전체", "header: notes · window · mic (no [w/n] while everything fits)")
+  assert.equal(lines[1], "1234 공태 피지", "newest 6 notes start at row 1")
+  assert.equal(lines[6], "9050 수정", "latest line at the bottom")
+  assert.equal(st.scroll?.overflow, false)
   assert.equal(st.scroll?.rows, 6, "newest 6 notes = 6 wrapped rows")
-  assert.equal(st.scroll?.window, 3, "snapped to the last window (rows 2–5)")
+  assert.equal(st.scroll?.window, 1, "all 6 body rows fit one screen")
 
   // 9th line → old lines scroll up, the new line is visible at the bottom.
   await hear(fake, "9060 검진")
@@ -441,11 +464,11 @@ async function main() {
   assert.equal(st.notes.length, 9)
   assert.equal(st.notesPage, 0)
   lines = board(fake).lines
-  assert.equal(lines.length, 5)
-  assert.equal(lines[1], "9030 공태", "snap to bottom: previous top lines pushed off")
-  assert.equal(lines[3], "9050 수정")
-  assert.equal(lines[4], "9060 검진", "new line visible at the bottom")
-  assert.equal(lines[0], "✎ 9 · 1/2 [3/3] · 🎙전체")
+  assert.equal(lines.length, 7)
+  assert.equal(lines[1], "9010 무발정", "window = newest 6 notes")
+  assert.equal(lines[5], "9050 수정")
+  assert.equal(lines[6], "9060 검진", "new line visible at the bottom")
+  assert.equal(lines[0], "✎ 9 · 1/2 · 🎙전체")
 
   // Older window only on manual back-paging.
   await hear(fake, "다음 페이지")
@@ -485,9 +508,9 @@ async function main() {
   assert.equal(st.notesPage, 0, "new note auto-scrolls to the newest window")
   assert.equal(st.notes.length, 10)
   lines = board(fake).lines
-  assert.equal(lines[4], "9070 무발정", "newest line visible at the bottom")
-  assert.equal(lines[1], "9040 피지", "window = last 6 notes, snapped to its last 4 rows")
-  assert.equal(st.scroll?.row, 2, "new note snaps the scroll window to the bottom")
+  assert.equal(lines[6], "9070 무발정", "newest line visible at the bottom")
+  assert.equal(lines[1], "9020 임신", "window = last 6 notes (all fit one screen)")
+  assert.equal(st.scroll?.row, 0, "all 6 body rows fit → top row 0")
 
   // 6) Simultaneous display & action: checklist page (≤3) + newest notes (≤3).
   st = (await fake.request("clearNotes", {})) as AppState
@@ -495,9 +518,9 @@ async function main() {
   const simList = ["0612 수정", "0231 낭종", "0455 감정", "3745 낭종", "3746 검진"].join("\n")
   st = (await fake.request("setText", {text: simList, title: "여성일"})) as AppState
   lines = board(fake).lines
-  assert.equal(lines.length, 5, "v1.2.0: 5 items = 5 rows → [1/2] + 4-row window")
-  assert.equal(lines[0], "여성일 · ✓ 0/5 · ✎ 0 [1/2] · 🎙전체", "header: title + counts + [1/2] indicator + mic")
-  assert.equal(lines[4], "□ 3745 낭종", "first window = rows 0–3")
+  assert.equal(lines.length, 6, "v1.3.0: 5 items + header = 6 rows → one screen")
+  assert.equal(lines[0], "여성일 · ✓ 0/5 · ✎ 0 · 🎙전체", "header: title + counts + mic (no indicator while it fits)")
+  assert.equal(lines[5], "□ 3746 검진", "all 5 items on the first screen")
 
   // "3745 임신": dictated AND auto-checks 3745.
   await hear(fake, "3745 임신")
@@ -516,29 +539,31 @@ async function main() {
   await hear(fake, "9104 임신")
   st = await stateOf(fake)
   lines = board(fake).lines
-  assert.equal(lines.length, 5, "3 checklist + 3 notes = 6 rows → [3/3] + 4-row window")
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 3 [3/3] · 🎙전체")
-  assert.equal(lines[1], "□ 0455 감정", "snapped to the bottom: newest notes in view")
-  assert.equal(lines[2], "✎ 3745 임신")
-  assert.equal(lines[3], "✎ 4496 1646 sf")
-  assert.equal(lines[4], "✎ 9104 임신")
+  assert.equal(lines.length, 7, "3 checklist + 3 notes + header = 7 rows → fits, no scroll")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 3 · 🎙전체")
+  assert.equal(lines[1], "□ 0612 수정", "checklist top area")
+  assert.equal(lines[3], "□ 0455 감정")
+  assert.equal(lines[4], "✎ 3745 임신")
+  assert.equal(lines[5], "✎ 4496 1646 sf")
+  assert.equal(lines[6], "✎ 9104 임신")
 
   // 4 notes → the oldest of the 3-note window scrolls off.
   await hear(fake, "1234 공태 피지")
   st = await stateOf(fake)
   assert.equal(st.notesPages, 2, "4 notes / 3 per window = 2 windows")
   lines = board(fake).lines
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 4 [3/3] · 🎙전체")
-  assert.equal(lines[2], "✎ 4496 1646 sf", "auto-scroll within the 3-line dictation area")
-  assert.equal(lines[4], "✎ 1234 공태 피지")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 4 · 🎙전체")
+  assert.equal(lines[4], "✎ 4496 1646 sf", "notes area keeps the newest 3 notes")
+  assert.equal(lines[5], "✎ 9104 임신")
+  assert.equal(lines[6], "✎ 1234 공태 피지")
 
   await hear(fake, "9070 무발정")
   st = await stateOf(fake)
   lines = board(fake).lines
-  assert.equal(lines.length, 5)
-  assert.equal(lines[2], "✎ 9104 임신")
-  assert.equal(lines[3], "✎ 1234 공태 피지")
-  assert.equal(lines[4], "✎ 9070 무발정", "latest dictated line always at the bottom")
+  assert.equal(lines.length, 7)
+  assert.equal(lines[4], "✎ 9104 임신")
+  assert.equal(lines[5], "✎ 1234 공태 피지")
+  assert.equal(lines[6], "✎ 9070 무발정", "latest dictated line always at the bottom")
 
   // Swipe to checklist page 2 (items 4–5, 3 per page).
   fake.emit(fake.session.input.onTouch, {kind: "swipe_up"})
@@ -546,8 +571,8 @@ async function main() {
   st = await stateOf(fake)
   assert.equal(st.page, 1)
   lines = board(fake).lines
-  assert.equal(lines.length, 5, "2 items + 3 notes = 5 rows → [1/2] + 4-row window")
-  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 5 [1/2] · 🎙전체")
+  assert.equal(lines.length, 6, "2 items + 3 notes + header = 6 rows → one screen")
+  assert.equal(lines[0], "여성일 · ✓ 1/5 · ✎ 5 · 🎙전체")
   assert.equal(lines[1], "✓ 3745 낭종")
   assert.equal(lines[2], "□ 3746 검진")
   assert.equal(lines[3], "✎ 9104 임신")
@@ -560,8 +585,8 @@ async function main() {
   assert.equal(st.notes[5]?.text, "3746 완료")
   assert.equal(st.notesPage, 0)
   lines = board(fake).lines
-  assert.equal(lines[1], "✓ 3746 검진", "snapped to the bottom: last checklist row + newest notes")
-  assert.equal(lines[4], "✎ 3746 완료")
+  assert.equal(lines[2], "✓ 3746 검진", "last checklist row + newest notes together")
+  assert.equal(lines[5], "✎ 3746 완료")
 
   // "3745 취소" unchecks across pages and adds no note.
   await hear(fake, "3745 취소")
@@ -588,22 +613,22 @@ async function main() {
   )
   st = (await fake.request("setText", {text: truncList, title: "긴목록"})) as AppState
   lines = board(fake).lines
-  assert.equal(lines.length, 5, "v1.2.0: header + 4-row window")
-  assert.equal(lines[0], "긴목록 · ✓ 0/7 · ✎ 7 [1/4] · 🎙전체", "7 rows (long item wraps to 2) → 4 windows")
+  assert.equal(lines.length, 7, "v1.3.0: header + 6-row window")
+  assert.equal(lines[0], "긴목록 · ✓ 0/7 · ✎ 7 [1/2] · 🎙전체", "8 rows (long item wraps to 2) → 2 windows alongside the 3-note window")
   assert.equal(lines.some((l) => l.endsWith("…")), false, "v1.2.0: nothing is shortened with …")
   assert.ok(lines.slice(1).every((l) => emWidth(l) <= LINE_MAX_UNITS + 1e-9), "every wrapped row fits the 54-unit (Korean 27자) glasses row")
   assert.ok((lines[1] as string).startsWith("□ 가나다"), "long item row 1 starts with the check box")
   assert.equal(lines[2], "타파하", "v1.2.0: row 1 holds □ + 25자 (53 units), the remaining 3자 continue on the next row — nothing clipped")
   const newestNote = `✎ ${st.notes[st.notes.length - 1]?.text}`
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: true}})) as AppState
-  assert.equal(st.scroll?.windows, 4, "7 rows / 4-row window = 4 windows")
+  assert.equal(st.scroll?.windows, 2, "8 rows / 6-body-row window = 2 windows")
   for (let i = 0; i < 20; i++) {
     const cur = await stateOf(fake)
     if (cur.scroll?.window === cur.scroll?.windows) break
     await scrollTickForTest()
   }
   st = await stateOf(fake)
-  assert.equal(st.scroll?.window, 4, "scrolling reaches the last window")
+  assert.equal(st.scroll?.window, st.scroll?.windows, "scrolling reaches the last window")
   assert.equal((st.scroll?.visible || []).includes(newestNote), true, "newest note visible at the end")
   await emitScrollToTop(fake)
   st = (await fake.request("setSettings", {settings: {...st.settings, autoScroll: false}})) as AppState
@@ -628,7 +653,7 @@ async function main() {
   assert.equal(st.page, 0)
   assert.equal(st.notifications.length, 2)
   lines = board(fake).lines
-  assert.equal(lines[0], "권영학 · ✓ 1/2 · ✎ 7 [1/2] · 🎙전체", "header: title + counts + indicator + mic (2 items + 3 notes = 5 rows)")
+  assert.equal(lines[0], "권영학 · ✓ 1/2 · ✎ 7 · 🎙전체", "header: title + counts + mic (2 items + 3 notes = 5 rows)")
   assert.equal(lines[1], "✓ 0412 감정")
   assert.equal(lines[2], "□ 0520 수정")
   assert.equal(lines[3], "✎ 9070 무발정", "latest 3 notes still below the checklist")
@@ -725,11 +750,11 @@ async function main() {
   assert.equal(st.items.length, 0)
   assert.equal(st.notes.length, beforeRemove - 1)
   lines = board(fake).lines
-  assert.equal(lines[0], `✎ ${beforeRemove - 1} [1/3] · 🎙전체`, "notes-only: count + window indicator + mic")
-  assert.equal(lines.length, 5)
-  assert.equal(st.scroll?.overflow, true)
-  assert.equal(st.scroll?.rows, beforeRemove - 1, "6 notes = 6 rows → 3 windows of 4")
-  assert.equal(st.scroll?.row, 0, "clearAll resets the scroll to the top")
+  assert.equal(lines[0], `✎ ${beforeRemove - 1} · 🎙전체`, "notes-only: count + mic (one page, no indicator)")
+  assert.equal(lines.length, 7, "header + 6 notes = 7 rows → one screen")
+  assert.equal(st.scroll?.overflow, false)
+  assert.equal(st.scroll?.rows, beforeRemove - 1, "6 notes = 6 rows fit one screen")
+  assert.equal(st.scroll?.window, 1, "clearAll resets the scroll window")
 
   // Persistence: state is in session.storage (no mode field any more).
   const saved = JSON.parse(fake.storage.get("pickleG2.state.v1") as string) as AppState
@@ -1159,20 +1184,21 @@ async function main() {
   assert.deepEqual(
     ft.lines,
     [
-      "🐂 3157 · 이력 [1/2]",
+      "🐂 3157 · 이력",
       "🐂 3157 · 2건 · 탭=복귀",
       `가람목장 3157 · ${mmdd(isoDaysAgo(0))}(0일) 11차`,
       "KPN 9001 · 수정완료 · A동",
       `나래목장 3157 · ${mmdd(isoDaysAgo(30))}(30일) 1차`,
+      "KPN 9002 · 재확인 · B동",
     ],
-    "v1.2.0: multi-match — header [1/2] + 4-row window (5 rows auto-scroll)",
+    "v1.3.0: multi-match — 6 rows fit one 7-row screen (no scroll)",
   )
-  assert.equal(ft.maxLines, 5)
+  assert.equal(ft.maxLines, 6)
   assert.equal(st.scroll?.kind, "history", "phone preview knows the history overlay is showing")
-  assert.equal(st.scroll?.overflow, true, "5 history rows > 4-row window → auto-scroll")
+  assert.equal(st.scroll?.overflow, false, "6 history rows fit the 6-body-row screen")
   st = (await fake.request("scrollStep", {delta: 1})) as AppState
-  assert.equal(st.scroll?.window, 2, "next tick → last window")
-  assert.equal(frameText(fake).lines[4], "KPN 9002 · 재확인 · B동", "the last history row is shown by scrolling")
+  assert.equal(st.scroll?.window, 1, "nothing to scroll → stays on window 1")
+  assert.equal(frameText(fake).lines[5], "KPN 9002 · 재확인 · B동", "the last history row is on screen already")
   assert.match(st.lastVoice || "", /2건/)
   assert.equal(st.notes.length, 0)
   assert.equal(st.items[0]?.done, false, "lookup does not touch the checklist")
@@ -1204,18 +1230,19 @@ async function main() {
   assert.deepEqual(
     ft.lines,
     [
-      "🐂 4496 · 다솜목장 · 이력 [1/2]",
+      "🐂 4496 · 다솜목장 · 이력",
       "🐂 4496 · 다솜목장 (3303-4496-3)",
       `수정: ${isoDaysAgo(0)} (0일) · 2차`,
       "KPN: 9003 · 감정: 수정완료",
       "특이: 메모 ab",
+      "(탭 = 목록 복귀)",
     ],
-    "v1.2.0: single match detail — [1/2] + first 4 rows; the close hint scrolls in",
+    "v1.3.0: single match detail — 5 detail rows + close hint all fit one screen",
   )
-  assert.equal(ft.maxLines, 5)
+  assert.equal(ft.maxLines, 6)
   st = (await fake.request("scrollStep", {delta: 1})) as AppState
-  assert.equal(st.scroll?.window, 2, "scrollStep moves the history window")
-  assert.equal(frameText(fake).lines[4], "(탭 = 목록 복귀)", "last row (close hint) shown on the next tick")
+  assert.equal(st.scroll?.window, 1, "no scrolling needed on a 6-row history view")
+  assert.equal(frameText(fake).lines[5], "(탭 = 목록 복귀)", "close hint is visible right away")
   await hear(fake, "복귀")
   st = await stateOf(fake)
   assert.equal(st.history ?? null, null, '"복귀" closes the history view')
@@ -1283,15 +1310,18 @@ async function main() {
   assert.deepEqual(
     ft.lines,
     [
-      "🐂 1234 · 이력 [1/4]",
+      "🐂 1234 · 이력 [1/2]",
       "🐂 1234 · 3건 · 탭=복귀",
       `라온목장 1234 · ${mmdd(isoDaysAgo(10))}(10일) 2차`,
       "KPN 9004 · 임신",
       `마루목장 1234 · ${mmdd(isoDaysAgo(400))}(400일) 5차`,
+      "KPN 9005 · 임신 · C동",
+      "바다목장 1234 · -",
     ],
-    "v1.2.0: 3 matches = 7 rows → [1/4] + 4-row window (the rest scrolls in)",
+    "v1.3.0: 3 matches = 7 rows → [1/2] + 6-row window (the last row scrolls in)",
   )
-  assert.equal(ft.maxLines, 5)
+  assert.equal(ft.maxLines, 7)
+  assert.equal((await stateOf(fake)).scroll?.windows, 2, "7 history rows / 6-body-row window = 2 windows")
   await hear(fake, "닫아")
 
   // 단독 발화 조회 끄기 설정 — 명시적 조회(조회 4496)는 계속 동작
@@ -1413,6 +1443,7 @@ async function main() {
     "0612 수정 — 난포 18mm, 황체 없음. 오후 4시 재확인 권장.",
     "0231 낭종 — 좌측 난소 3cm 낭종, 다음 주 재검.",
     "0455 감정 — 임신 확인, 재감정 불필요.",
+    "결론: 0612는 오후 4시에 재확인 후 수정하고, 0231은 다음 주 초음파로 낭종 크기를 다시 확인합니다.",
   ].join("\n")
   s2 = (await f2.request("showDoc", {text: answer, title: "피클 답변"})) as AppState
   assert.ok(s2.doc, "doc overlay pinned")
@@ -1421,12 +1452,12 @@ async function main() {
   assert.equal(s2.notes.length, 0, "doc does not touch dictation notes")
   let dlines = board(f2).lines
   assert.match(dlines[0] || "", /^📄 피클 답변 \[1\/\d+\]$/, "doc header = 📄 제목 [1/n]")
-  assert.ok(dlines.length <= 5, "doc = header + 4-row window")
+  assert.ok(dlines.length <= 7, "doc = header + 6-row window (v1.3.0 7-row screen)")
   assert.ok(dlines.slice(1).every((l) => emWidth(l) <= LINE_MAX_UNITS + 1e-9), "doc rows wrap to 54 units")
-  assert.equal(s2.scroll?.overflow, true, "long answer taller than 4 rows → auto-scroll")
+  assert.equal(s2.scroll?.overflow, true, "long answer taller than 6 body rows → auto-scroll")
   const docRows = s2.scroll?.rows || 0
   const docWindows = s2.scroll?.windows || 0
-  assert.equal(docWindows, docRows - 4 + 1, "one row per step")
+  assert.equal(docWindows, docRows - 6 + 1, "one row per step")
 
   // Every wrapped row of the answer is shown in order (nothing clipped)
   s2 = (await f2.request("setSettings", {settings: {...s2.settings, autoScroll: true, scrollSpeed: "normal"}})) as AppState
@@ -1527,12 +1558,78 @@ async function main() {
 
   stopTimersForTest()
 
+  // 16) v1.3.0 — 한 화면 줄 수 설정 · 호스트 capacity 추적 · 음성 구독 폴백
+  const f3 = fakeSession<Channels>()
+  f3.connect(true, "Even Realities G2")
+  // Simulate a host where forLanguage() throws → the app must fall back to on().
+  ;(f3.session.transcription as unknown as {forLanguage: () => never}).forLanguage = () => {
+    throw new Error("forLanguage unavailable")
+  }
+  await startMiniapp(f3.session)
+  await f3.settled(20)
+  setCapabilities(f3, G2_CAPS)
+  await f3.settled(20)
+  let s3 = (await f3.request("getState", {})) as AppState
+  assert.equal(s3.voice?.subscribed, true, "v1.3.0: forLanguage failure → on() fallback keeps the mic subscribed")
+  assert.equal(s3.voice?.mode, "auto", "fallback subscription mode = auto (on)")
+  f3.hear("3745 완료")
+  await f3.settled(20)
+  s3 = (await f3.request("getState", {})) as AppState
+  assert.ok((s3.voice?.lastAt || 0) > 0, "fallback stream delivers events (last receive time)")
+  assert.equal(s3.voice?.lastText, "3745 완료")
+  assert.equal(s3.voice?.lastFinal, true, "final utterance flagged as final")
+
+  // (A fresh fake with no storage keeps the previous in-memory board → clear it.)
+  await f3.request("clearAll", {})
+  await f3.request("clearNotes", {})
+  s3 = (await f3.request("setText", {text: long, title: "여성일"})) as AppState
+  assert.equal(board(f3).lines.length, 7, "default auto (no host capacity) → 7 rows total (1 header + 6 body)")
+  s3 = (await f3.request("setSettings", {settings: {...s3.settings, screenRows: 5}})) as AppState
+  let l3 = board(f3).lines
+  assert.equal(l3.length, 5, "5줄 setting → header + 4 body rows")
+  assert.equal(l3[4], "□ 0103 항목4", "page 1 shows 4 items at 5줄")
+  assert.equal(s3.pages, 3, "10 items / 4 per page = 3 pages at 5줄")
+  assert.equal(s3.pageSize, 4, "pageSize follows the screen rows (5 total → 4 body)")
+  s3 = (await f3.request("setSettings", {settings: {...s3.settings, screenRows: 8}})) as AppState
+  l3 = board(f3).lines
+  assert.equal(l3.length, 8, "8줄 setting → header + 7 body rows")
+  assert.equal(s3.pageSize, 7, "pageSize follows the screen rows (8 total → 7 body)")
+  assert.equal(s3.pages, 2, "10 items / 7 per page = 2 pages at 8줄")
+
+  // Host textLayout capacity (자동 = 최대): capacity 5 → 4 body rows.
+  f3.answer(f3.session.display.render, async (_els: unknown, opts?: {includeTextLayout?: boolean}) => {
+    if (opts?.includeTextLayout) {
+      return {status: "displayed", textLayout: {board: {lines: [], lineStarts: [], capacity: 5, truncated: false}}}
+    }
+    return {status: "displayed"}
+  })
+  s3 = (await f3.request("setSettings", {settings: {...s3.settings, screenRows: "auto"}})) as AppState
+  const rendersBeforeProbe = f3.calls.filter((c) => c.api === "display.render").length
+  s3 = (await f3.request("rerender", {})) as AppState
+  const probeCall = f3.calls.filter((c) => c.api === "display.render")[rendersBeforeProbe]
+  assert.equal(
+    (probeCall?.args[1] as {includeTextLayout?: boolean} | undefined)?.includeTextLayout,
+    true,
+    "v1.3.0: capacity probe asks the host with includeTextLayout: true",
+  )
+  l3 = board(f3).lines
+  assert.equal(l3.length, 5, "host capacity 5 → header + 4 body rows")
+  assert.equal(s3.scroll?.viewport, 4, "scroll viewport follows the host capacity")
+  assert.equal(s3.scroll?.visible.length, 4)
+
+  // Phone can still override the host capacity (7줄 → 6 body rows).
+  s3 = (await f3.request("setSettings", {settings: {...s3.settings, screenRows: 7}})) as AppState
+  l3 = board(f3).lines
+  assert.equal(l3.length, 7, "7줄 setting overrides host capacity 5 → 6 body rows")
+
+  stopTimersForTest()
+
   console.log(
     "smoke test OK —",
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.2.0 auto-scroll + doc overlay + scroll voice; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.3.0 7-row screen + host capacity + screenRows 5~8 + voice forLanguage/on + 마지막 인식; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 

@@ -5,9 +5,9 @@
  */
 
 import type {Rpc} from "@mentra/miniapp/ui"
-import type {ScrollInfo, ScrollSpeed} from "./scroll"
+import type {ScrollInfo, ScreenRows, ScrollSpeed} from "./scroll"
 
-export type {ScrollInfo, ScrollSpeed}
+export type {ScrollInfo, ScreenRows, ScrollSpeed}
 
 /** What the glasses microphone is hearing: "auto" lets the cloud detect it. */
 export type SourceLang = "auto" | "en" | "ja" | "zh" | "es" | "ko"
@@ -32,6 +32,8 @@ export interface Settings {
   autoScroll: boolean
   /** v1.2.0: scroll speed — slow 4s / normal 2.5s / fast 1.5s per row. */
   scrollSpeed: ScrollSpeed
+  /** v1.3.0: 한 화면 줄 수 — "auto" (host capacity / 7) or fixed 5/6/7/8 total rows. */
+  screenRows: ScreenRows
 }
 
 /** v1.2.0 — what the glasses show right now (for the phone preview). */

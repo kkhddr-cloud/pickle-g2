@@ -27,16 +27,22 @@ import type {
   PickleNotification,
   ScrollState,
   Settings,
+  VoiceDiagnostics,
+  VoiceMode,
 } from "../shared/channels"
 import {farmNamesOf, historyLines, parseCowDb, searchCows, todayISO} from "../shared/cowdb"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
 import {
   HEADER_MAX_UNITS,
   LINE_MAX_UNITS,
+  MAX_SCREEN_ROWS,
   SCROLL_INTERVAL_MS,
   SCROLL_SPEED_LABEL,
   charWidth,
+  clampHostCapacity,
+  normalizeScreenRows,
   normalizeScrollSpeed,
+  resolveScreenRows,
   scrollIndicator,
   scrollInfoFor,
   scrollMaxRow,
@@ -62,8 +68,17 @@ const STORAGE_KEY = "pickleG2.state.v1"
 const COWDB_KEY = "pickleG2.cowDb.v1"
 const MAX_NOTIFICATIONS = 30
 const MAX_NOTES = 200
-/** v1.2.0 — body rows visible on the glasses at once (header 1 + 4 = 5 rows on G2). */
-const SCROLL_VIEW_ROWS = 4
+/**
+ * v1.3.0 — 한 화면 줄 수 최대화.
+ * The canvas (576x288) is filled top to bottom (box y=0, h=canvasH) and the
+ * body row count is no longer capped at 4: the host's
+ * `textLayout.board.capacity` sets it when reported, otherwise the G2 default
+ * is 7 total rows (1 header + 6 body). The phone can pin 5/6/7/8 rows.
+ */
+/** Row limit sent on the one-shot capacity probe (never clips the real frame). */
+const CAPACITY_PROBE_MAX_LINES = MAX_SCREEN_ROWS
+/** Both apps use the same full-height, near-zero-side-margin text box. */
+const BOARD_BOX_X = 2
 
 const DEFAULT_SETTINGS: Settings = {
   keywords: ["[", "수정", "권영학", "여성일", "체크"],
@@ -76,10 +91,15 @@ const DEFAULT_SETTINGS: Settings = {
   dictateFilter: "trigger",
   // v1.1.0: DB가 로드돼 있으면 체크리스트에 없는 4자리 숫자 단독 발화도 이력 조회.
   cowBareLookup: true,
-  // v1.2.0: 4줄을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
+  // v1.2.0: 줄을 넘으면 자동 스크롤(기본 켜짐 · 보통 2.5초).
   autoScroll: true,
   scrollSpeed: "normal",
+  // v1.3.0: host capacity / 7 total rows by default; phone can pin 5/6/7/8.
+  screenRows: "auto",
+  // v1.3.0: 한국어 전용 forLanguage("ko-KR") 우선 (실패 시 on() 폴백).
+  voiceLang: "ko",
 }
+
 
 function defaultSettings(): Settings {
   return {
@@ -93,6 +113,8 @@ function defaultSettings(): Settings {
     cowBareLookup: DEFAULT_SETTINGS.cowBareLookup,
     autoScroll: DEFAULT_SETTINGS.autoScroll,
     scrollSpeed: DEFAULT_SETTINGS.scrollSpeed,
+    screenRows: DEFAULT_SETTINGS.screenRows,
+    voiceLang: DEFAULT_SETTINGS.voiceLang,
   }
 }
 
@@ -116,6 +138,7 @@ function freshState(): AppState {
     history: null,
     doc: null,
     scroll: null,
+    voice: null,
   }
 }
 
@@ -140,6 +163,12 @@ let canvasH = 288
 let headerH = 40
 let lineH = 36
 let pageSize = 6
+
+// v1.3.0 — host-reported text capacity (textLayout.board.capacity) for the
+// current box/canvas. Probed once per canvas/connection; null = use fallback 7.
+let hostCapacity: number | null = null
+let capacityProbed = false
+let canvasSig = ""
 
 let retryCount = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
@@ -167,6 +196,7 @@ function cloneState(): AppState {
   snap.pageSize = checklistCap()
   snap.notesPages = notesPageCount()
   snap.scroll = scrollSnapshot()
+  snap.voice = voiceSnapshot()
   return snap
 }
 
@@ -190,7 +220,31 @@ function updateLayout(s: TypedMiniappSession<Channels>): void {
   canvasH = h
   headerH = Math.max(30, Math.round(h * 0.14)) // 40 on 288
   lineH = Math.max(26, Math.round(h * 0.125)) // 36 on 288
-  pageSize = Math.max(1, Math.floor((h - headerH - 2) / lineH)) // 6 on 288
+  pageSize = Math.max(1, Math.floor((h - headerH - 2) / lineH)) // 6 on 288 → 1 header + 6 body = 7 total
+  const sig = `${w}x${h}`
+  if (sig !== canvasSig) {
+    canvasSig = sig
+    hostCapacity = null
+    capacityProbed = false
+  }
+}
+
+/** v1.3.0 — total rows on the glasses (header row included). */
+function totalScreenRows(): number {
+  return resolveScreenRows(state.settings.screenRows, hostCapacity, pageSize + 1)
+}
+
+/** v1.3.0 — body rows visible at once (total rows minus the 1 header row). */
+function scrollViewport(): number {
+  return Math.max(1, totalScreenRows() - 1)
+}
+
+/** Row count the host reported for our text element (textLayout[id].capacity). */
+function readHostCapacity(result: RenderResult | null, id: string): number | null {
+  const layout = result?.textLayout
+  if (!layout || typeof layout !== "object") return null
+  const entry = layout[id] || layout["text[0]"]
+  return entry ? clampHostCapacity(entry.capacity) : null
 }
 
 // ---------------------------------------------------------------------------
@@ -271,14 +325,16 @@ function bothShown(): boolean {
 
 /** Checklist items per page on the glasses (halved when dictation shares the board). */
 function checklistCap(): number {
-  if (!bothShown()) return pageSize
-  return Math.max(1, Math.floor(pageSize / 2))
+  const vp = scrollViewport()
+  if (!bothShown()) return vp
+  return Math.max(1, Math.floor(vp / 2))
 }
 
 /** Dictated lines per window on the glasses (halved when the checklist shares the board). */
 function notesCap(): number {
-  if (!bothShown()) return pageSize
-  return Math.max(1, pageSize - Math.floor(pageSize / 2))
+  const vp = scrollViewport()
+  if (!bothShown()) return vp
+  return Math.max(1, vp - Math.floor(vp / 2))
 }
 
 function pageCount(): number {
@@ -371,11 +427,6 @@ interface GlassView {
   rows: ViewRow[]
   viewport: number
   info: ScrollInfo
-}
-
-/** Body rows visible at once: 4 on the G2 (header 1 + 4 = 5 rows total). */
-function scrollViewport(): number {
-  return Math.max(1, Math.min(SCROLL_VIEW_ROWS, pageSize))
 }
 
 function buildBoardRows(): ViewRow[] {
@@ -608,12 +659,18 @@ async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {})
   const lines: string[] = [view.header, ...visible]
   const maxLines = lines.length
 
+  // v1.3.0 — the first frame on this canvas asks the host how many rows the
+  // full-height box can really show (render(..., {includeTextLayout:true}) →
+  // textLayout.board.capacity). That probe frame uses an unbounded line limit
+  // and is then immediately redrawn with maxLines = lines.length (the real
+  // frame), using the host capacity for the body row count.
+  const probing = !capacityProbed && !scrollTick
   const board: RenderElement = {
     type: "text",
     id: BOARD_ID,
-    box: {x: 4, y: 6, w: canvasW - 8, h: canvasH - 12},
+    box: {x: BOARD_BOX_X, y: 0, w: canvasW - BOARD_BOX_X * 2, h: canvasH},
     text: lines.join("\n"),
-    style: {breakMode: "word", overflow: "ellipsis", maxLines},
+    style: {breakMode: "word", overflow: "ellipsis", maxLines: probing ? CAPACITY_PROBE_MAX_LINES : maxLines},
   }
 
   // Timer ticks update only while our frame is still the current one; on hosts
@@ -621,8 +678,12 @@ async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {})
   // display back from another app.
   const withToken = scrollTick && !!displayToken
   try {
-    const result = withToken ? await s.display.render([board], {ifDisplayToken: displayToken}) : await s.display.render([board])
-    recordDisplayResult(result, false)
+    const result = withToken
+      ? await s.display.render([board], {ifDisplayToken: displayToken})
+      : await s.display.render([board], probing ? {includeTextLayout: true} : {})
+    // On the probe frame the host's capacity is what we came for: record the
+    // final (capacity-derived) frame's status below, not the temporary probe's.
+    if (!probing) recordDisplayResult(result, false)
     if (result.status === "blocked") {
       if (withToken) {
         // Another app owns the display now — stop ticking until a normal render.
@@ -634,10 +695,19 @@ async function renderGlasses(notifyUi = true, opts: {scrollTick?: boolean} = {})
       }
       // Another miniapp owns the display right now — try again shortly.
       scheduleRetry()
+      if (probing) recordDisplayResult(result, false)
     } else {
       retryCount = 0
       cancelScheduledRetry()
       displayToken = result.displayToken
+      if (probing) {
+        capacityProbed = true
+        const cap = readHostCapacity(result, BOARD_ID)
+        if (cap !== null) hostCapacity = cap
+        // Redraw at once with the real capacity and maxLines = lines.length.
+        await renderGlasses(notifyUi)
+        return
+      }
     }
   } catch (err) {
     console.warn("[pickle-g2] display.render failed", err)
@@ -669,6 +739,7 @@ async function persist(): Promise<void> {
     delete save.history
     delete save.doc
     delete save.scroll
+    delete save.voice
     delete save.cowDbError
     await s.storage.set(STORAGE_KEY, JSON.stringify(save))
   } catch (err) {
@@ -724,6 +795,8 @@ function sanitizeSettings(value: unknown): Settings {
     cowBareLookup: typeof v.cowBareLookup === "boolean" ? v.cowBareLookup : DEFAULT_SETTINGS.cowBareLookup,
     autoScroll: typeof v.autoScroll === "boolean" ? v.autoScroll : DEFAULT_SETTINGS.autoScroll,
     scrollSpeed: normalizeScrollSpeed(v.scrollSpeed),
+    screenRows: normalizeScreenRows(v.screenRows),
+    voiceLang: v.voiceLang === "auto" ? "auto" : "ko",
   }
 }
 
@@ -1005,7 +1078,7 @@ async function flashClearedBoard(): Promise<void> {
   const banner: RenderElement = {
     type: "text",
     id: BOARD_ID,
-    box: {x: 4, y: 6, w: canvasW - 8, h: canvasH - 12},
+    box: {x: BOARD_BOX_X, y: 0, w: canvasW - BOARD_BOX_X * 2, h: canvasH},
     text: "✓ 화면 비움 · 새로 시작",
     style: {breakMode: "word", overflow: "ellipsis", maxLines: 1},
   }
@@ -1038,6 +1111,27 @@ function deleteLastNote(): boolean {
 // ---------------------------------------------------------------------------
 
 let voiceUnsub: (() => void) | null = null
+// v1.3.0 — live diagnostics for the phone: which stream is held + last event.
+let voiceMode: VoiceMode = ""
+let voiceSubKey: "ko" | "auto" | "" = ""
+let voiceError: string | undefined
+let voiceLastAt: number | undefined
+let voiceLastText: string | undefined
+let voiceLastFinal: boolean | undefined
+
+function voiceSnapshot(): VoiceDiagnostics {
+  const want = state.settings.voiceControl === true
+  const subscribed = voiceUnsub !== null
+  return {
+    mode: voiceMode,
+    state: subscribed ? "subscribed" : want ? "failed" : "off",
+    subscribed,
+    lastAt: voiceLastAt,
+    lastText: voiceLastText,
+    lastFinal: voiceLastFinal,
+    error: voiceError,
+  }
+}
 
 function shortLabel(text: string): string {
   const t = text.trim()
@@ -1392,78 +1486,96 @@ function dictateFilterLabel(f: DictateFilter): string {
   return '호출어 "기록/메모"'
 }
 
-/** Subscribe to the glasses mic only while voice control is on. */
+/**
+ * Subscribe to the glasses mic only while voice control is on.
+ *
+ * v1.3.0 — the voice stream stalled on the phone when `configure({languageHints,
+ * vocabulary})` was called before subscribing (transcription events never came),
+ * while 실시간 번역 worked with a plain `forLanguage("ko-KR")` / `on()` listener.
+ * So `configure()` is NOT called any more; we first subscribe with
+ * `forLanguage("ko-KR", ...)` (same stream the translate app uses), and only
+ * when that is unavailable / throws do we fall back to `on(...)`. The phone can
+ * switch the order (한국어 전용 ko-KR ↔ 자동 감지 on) and see 구독 상태 + 마지막 수신.
+ */
 function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
   const want = state.settings.voiceControl === true
-  if (want && !voiceUnsub) {
-    try {
-      // Korean hint + boosted command words (best effort; a host may refuse).
-      void Promise.resolve(
-        s.transcription.configure({
-          languageHints: ["ko"],
-          vocabulary: [
-            "완료",
-            "취소",
-            "해제",
-            "되돌리기",
-            "체크",
-            "받아쓰기",
-            "받아쓰기 켜",
-            "받아쓰기 꺼",
-            "마이크 켜",
-            "마이크 꺼",
-            "기록",
-            "메모",
-            "피클",
-            "방금 삭제",
-            "피클로 보내",
-            "메모 보내",
-            "새로 시작",
-            "화면 비워",
-            "초기화",
-            "임신",
-            "공태",
-            "무발정",
-            "피지",
-            "재감정",
-            "수정",
-            "유산",
-            "분만",
-            "치료",
-            "주사",
-            "난포",
-            "황체",
-            "조회",
-            "이력",
-            "닫아",
-            "목록",
-            "복귀",
-            "소 번호",
-          ],
-        }),
-      ).catch((err) => {
-        console.warn("[pickle-g2] transcription.configure failed", err)
-      })
-    } catch (err) {
-      console.warn("[pickle-g2] transcription.configure failed", err)
-    }
-    try {
-      voiceUnsub = s.transcription.on((data) => {
-        void handleTranscription(data).catch((err) => {
-          console.warn("[pickle-g2] voice command failed", err)
-        })
-      })
-    } catch (err) {
-      console.warn("[pickle-g2] voice subscription failed", err)
-      voiceUnsub = null
-    }
-  } else if (!want && voiceUnsub) {
+  const key: "ko" | "auto" | "" = want ? (state.settings.voiceLang === "auto" ? "auto" : "ko") : ""
+
+  // Settings toggled voiceControl off, or the mic stream mode changed → resubscribe.
+  if (voiceUnsub && key !== voiceSubKey) {
     try {
       voiceUnsub()
     } catch {
       // already torn down
     }
     voiceUnsub = null
+    voiceMode = ""
+    voiceSubKey = ""
+  }
+  if (!key || voiceUnsub) return
+
+  const onData = (data: TranscriptionData): void => {
+    // Any event proves the stream is alive — record it for the phone's 마지막 인식.
+    voiceLastAt = Date.now()
+    const spoken = data && typeof data.text === "string" ? data.text.trim() : ""
+    if (spoken) voiceLastText = spoken
+    voiceLastFinal = !!data && data.isFinal !== false
+    if (data && data.isFinal === false) {
+      // v1.3.0 — interim: show it softly on the phone, never act on it.
+      if (spoken && state.settings.voiceControl) {
+        state.lastVoice = `🎙 듣는 중: ${shortLabel(spoken)}`
+        pushState()
+      }
+      return
+    }
+    void handleTranscription(data).catch((err) => {
+      console.warn("[pickle-g2] voice command failed", err)
+    })
+  }
+
+  voiceError = undefined
+  voiceMode = ""
+  voiceSubKey = key
+  const tryForLanguage = (): boolean => {
+    try {
+      const t = s.transcription as unknown as {
+        forLanguage?: (lang: string, cb: (data: TranscriptionData) => void) => () => void
+      }
+      if (typeof t.forLanguage !== "function") return false
+      voiceUnsub = t.forLanguage("ko-KR", onData)
+      voiceMode = "ko-KR"
+      return !!voiceUnsub
+    } catch (err) {
+      console.warn("[pickle-g2] transcription.forLanguage(ko-KR) failed", err)
+      voiceError = err instanceof Error ? err.message : String(err)
+      voiceUnsub = null
+      return false
+    }
+  }
+  const tryOn = (): boolean => {
+    try {
+      if (typeof s.transcription.on !== "function") return false
+      voiceUnsub = s.transcription.on(onData)
+      voiceMode = "auto"
+      return !!voiceUnsub
+    } catch (err) {
+      console.warn("[pickle-g2] transcription.on failed", err)
+      voiceError = err instanceof Error ? err.message : String(err)
+      voiceUnsub = null
+      return false
+    }
+  }
+
+  const ok = key === "ko" ? tryForLanguage() || tryOn() : tryOn() || tryForLanguage()
+  if (ok) {
+    // Fresh listener: last-received resets so a stale timestamp cannot mislead.
+    voiceLastAt = undefined
+    voiceLastText = undefined
+    voiceLastFinal = undefined
+    voiceError = undefined
+  } else {
+    voiceSubKey = ""
+    if (!voiceError) voiceError = "음성 구독을 만들지 못했습니다"
   }
 }
 
@@ -1610,6 +1722,9 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     retryCount = 0
     cancelScheduledRetry()
     updateLayout(s)
+    // v1.3.0 — a tap on the status badge re-asks the host for its text capacity.
+    capacityProbed = false
+    updateVoiceSubscription(s)
     return sync()
   })
 
@@ -1778,6 +1893,9 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   scrollHold = false
   scrollPausedByBlock = false
   displayToken = undefined
+  // v1.3.0 — a fresh session re-asks the host for its text capacity.
+  hostCapacity = null
+  capacityProbed = false
 
   // Register UI handlers before any await, as the SDK advises.
   registerUi(s)
@@ -1828,6 +1946,7 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // Lifecycle
   s.on("ready", () => {
     updateLayout(s)
+    updateVoiceSubscription(s)
     void stateReady.then(() => renderGlasses())
   })
 
@@ -1836,6 +1955,8 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   // left blank from a render that happened while capabilities.display was null.
   s.on("capabilities", () => {
     updateLayout(s)
+    // v1.3.0 — re-probe the host's text capacity for the new display shape.
+    capacityProbed = false
     void stateReady.then(() => renderGlasses())
   })
 
@@ -1847,6 +1968,19 @@ export async function startMiniapp(s: TypedMiniappSession<Channels>): Promise<vo
   await stateReady
   clampPage()
   clampNotesPage()
+  // A (re)start is a fresh session: drop any listener left from the previous
+  // one so the mic subscription is registered on this session too.
+  if (voiceUnsub) {
+    try {
+      voiceUnsub()
+    } catch {
+      // already torn down
+    }
+    voiceUnsub = null
+  }
+  voiceSubKey = ""
+  voiceMode = ""
+  voiceError = undefined
   updateVoiceSubscription(s)
   await renderGlasses()
 }

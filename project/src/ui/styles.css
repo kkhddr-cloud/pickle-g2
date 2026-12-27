@@ -115,6 +115,42 @@ h2 {
   text-overflow: ellipsis;
 }
 
+/* ── v1.3.0 voice subscription + last recognized line ─── */
+.voice-diag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
+.voice-diag .vbadge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.voice-diag .vbadge.ok {
+  border-color: rgba(74, 222, 128, 0.6);
+  color: var(--accent);
+}
+
+.voice-diag .vbadge.bad {
+  border-color: rgba(248, 113, 113, 0.55);
+  color: var(--danger);
+}
+
+.voice-diag .vlast {
+  min-width: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ── glasses display status badge (1 compact line) ─── */
 .display-badge {
   display: flex;

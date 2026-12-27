@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState, type ChangeEvent} from "react"
-import type {AppState, DictateFilter, ScrollSpeed, Settings} from "../shared/channels"
+import type {AppState, DictateFilter, ScreenRows, ScrollSpeed, Settings} from "../shared/channels"
+import {SCREEN_ROWS_LABEL, SCREEN_ROWS_VALUES} from "../shared/scroll"
 
 const FILTER_OPTIONS: Array<{value: DictateFilter; label: string; example: string}> = [
   {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "메모 9104 임신"'},
@@ -12,6 +13,11 @@ const SPEED_OPTIONS: Array<{value: ScrollSpeed; label: string}> = [
   {value: "normal", label: "보통 2.5초"},
   {value: "fast", label: "빠르게 1.5초"},
 ]
+
+const SCREEN_OPTIONS: Array<{value: ScreenRows; label: string}> = SCREEN_ROWS_VALUES.map((v) => ({
+  value: v,
+  label: SCREEN_ROWS_LABEL[String(v)] || String(v),
+}))
 
 function filterInfo(f: DictateFilter): {value: DictateFilter; label: string; example: string} {
   return FILTER_OPTIONS.find((o) => o.value === f) || FILTER_OPTIONS[0]
@@ -109,6 +115,19 @@ export function App() {
   const curFilter = filterInfo(s.settings.dictateFilter)
   const dictateOn = s.settings.dictateEnabled !== false
   const dictateExample = curFilter.example
+  // v1.3.0 — 한 화면 줄 수 · 음성 구독 진단
+  const screenRows: ScreenRows = s.settings.screenRows || "auto"
+  const voiceLang = s.settings.voiceLang === "auto" ? "auto" : "ko"
+  const voiceDiag = s.voice || null
+  const voiceStateLabel = !s.settings.voiceControl
+    ? "음성 꺼짐"
+    : voiceDiag?.subscribed
+      ? `구독 중 · ${voiceDiag.mode === "ko-KR" ? "한국어 전용 ko-KR" : voiceDiag.mode === "auto" ? "자동 감지 on" : "연결 중"}`
+      : `구독 실패${voiceDiag?.error ? ` (${voiceDiag.error})` : ""}`
+  const voiceStateTone = !s.settings.voiceControl ? "off" : voiceDiag?.subscribed ? "ok" : "bad"
+  const lastRecognized = voiceDiag?.lastText
+    ? `"${voiceDiag.lastText.length > 28 ? `${voiceDiag.lastText.slice(0, 28)}…` : voiceDiag.lastText}" · ${formatTime(voiceDiag.lastAt || 0)}${voiceDiag.lastFinal === false ? " (듣는 중)" : ""}`
+    : "아직 없음"
 
   const submitPaste = async (): Promise<void> => {
     const text = pasteText.trim()
@@ -427,6 +446,10 @@ export function App() {
             {s.settings.voiceControl ? voiceHint : "음성 체크 꺼짐 (설정에서 켜기)"}
           </span>
         </div>
+        <div className="voice-diag" aria-live="polite">
+          <span className={`vbadge ${voiceStateTone}`}>{voiceStateLabel}</span>
+          <span className="vlast">마지막 인식: {lastRecognized}</span>
+        </div>
       </header>
 
       {error ? <div className="error">오류: {error}</div> : null}
@@ -465,12 +488,26 @@ export function App() {
               </button>
             ))}
           </div>
+          <div className="filter-chips" role="group" aria-label="한 화면 줄 수">
+            <span className="muted small">한 화면 줄 수</span>
+            {SCREEN_OPTIONS.map((o) => (
+              <button
+                key={String(o.value)}
+                type="button"
+                className={`fchip ${screenRows === o.value ? "on" : ""}`}
+                aria-pressed={screenRows === o.value}
+                onClick={() => updateSettings({screenRows: o.value})}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
           <div className="scroll-status">
             <span className="muted small">
               {s.scroll
                 ? s.scroll.overflow
-                  ? `안경 화면 [${s.scroll.window}/${s.scroll.windows}] · ${s.scroll.rows}줄을 4줄씩 ${autoScrollOn ? (scrollSpeed === "slow" ? "4초" : scrollSpeed === "fast" ? "1.5초" : "2.5초") + "마다" : "멈춤"}`
-                  : `안경 화면 1/1 · ${s.scroll.rows}줄 (한 화면에 다 보임)`
+                  ? `안경 화면 [${s.scroll.window}/${s.scroll.windows}] · ${s.scroll.rows}줄을 ${s.scroll.viewport}줄씩 ${autoScrollOn ? (scrollSpeed === "slow" ? "4초" : scrollSpeed === "fast" ? "1.5초" : "2.5초") + "마다" : "멈춤"} (한 화면 ${s.scroll.viewport + 1}줄) · ${screenRows === "auto" ? "자동(최대)" : `${screenRows}줄`}`
+                  : `안경 화면 1/1 · ${s.scroll.rows}줄 (한 화면에 다 보임 · 최대 ${s.scroll.viewport + 1}줄)`
                 : "안경에 표시할 내용 없음"}
             </span>
             {s.scroll && s.scroll.overflow ? (
@@ -564,7 +601,7 @@ export function App() {
           <span className="muted small">
             {s.doc && s.scroll && s.scroll.kind === "doc"
               ? `안경에 표시 중 [${s.scroll.window}/${s.scroll.windows}]`
-              : "4줄을 넘으면 자동 스크롤"}
+              : `한 화면 ${screenRows === "auto" ? "자동(최대)" : `${screenRows}줄`}을 넘으면 자동 스크롤`}
           </span>
         </div>
         <input
@@ -577,7 +614,7 @@ export function App() {
         <textarea
           className="textarea"
           rows={5}
-          placeholder="피클 채팅 답변이나 긴 글을 여기에 붙여넣으세요. 줄바꿈대로 안경에 맞춰 줄을 나누고, 4줄을 넘으면 2.5초마다 한 줄씩 자동으로 스크롤하며 끝까지 보여 줍니다."
+          placeholder="피클 채팅 답변이나 긴 글을 여기에 붙여넣으세요. 줄바꿈대로 안경에 맞춰 줄을 나누고, 한 화면(기본 7줄)을 넘으면 2.5초마다 한 줄씩 자동으로 스크롤하며 끝까지 보여 줍니다."
           value={docText}
           onChange={(e) => setDocText(e.target.value)}
         />
@@ -971,6 +1008,34 @@ export function App() {
               필터는 받아쓰기 카드 위 칩에서 1탭으로 바꿉니다. 개체 이력은 <b>"조회 3157"</b> · <b>"3157번"</b> ·{" "}
               <b>"다솜목장 4496"</b>처럼 말합니다.
             </p>
+            <div className="field">
+              <div className="field-label">음성 인식 방식 (안경 마이크)</div>
+              <div className="filter-chips" role="group" aria-label="음성 인식 방식">
+                <button
+                  type="button"
+                  className={`fchip ${voiceLang === "ko" ? "on" : ""}`}
+                  aria-pressed={voiceLang === "ko"}
+                  onClick={() => updateSettings({voiceLang: "ko"})}
+                >
+                  한국어 전용 (ko-KR)
+                </button>
+                <button
+                  type="button"
+                  className={`fchip ${voiceLang === "auto" ? "on" : ""}`}
+                  aria-pressed={voiceLang === "auto"}
+                  onClick={() => updateSettings({voiceLang: "auto"})}
+                >
+                  자동 감지 (on)
+                </button>
+              </div>
+              <p className="muted small">
+                구독 상태: <b>{voiceStateLabel}</b> · 마지막 인식: <b>{lastRecognized}</b>
+                {voiceDiag?.error ? ` · 오류: ${voiceDiag.error}` : ""}
+                <br />
+                기본은 실시간 번역과 같은 <b>한국어 전용 ko-KR</b> 스트림이고, 구독이 안 되면 자동 감지(on)로 넘어갑니다.{" "}
+                한참 말해도 마지막 인식이 안 바뀌면 다른 방식으로 바꿔 보세요.
+              </p>
+            </div>
             <label className="switch">
               <input
                 type="checkbox"
@@ -1071,12 +1136,13 @@ export function App() {
 
       {/* ── 6) 안경 조작 도움말 ─────────────────────────────────── */}
       <section className="card help">
-        <h2>안경 화면 (자동 스크롤 — v1.2.0)</h2>
+        <h2>안경 화면 (자동 스크롤 — v1.3.0)</h2>
         <ul>
           <li>머리글 1줄: <b>✓완료/전체 · ✎메모수 · 🎙대기|자동|전체|꺼짐</b> + 스크롤 중이면 <b>[2/5]</b> 진행 표시</li>
-          <li>본문 최대 4줄(머리글 포함 5줄) — 긴 줄은 한 줄 약 20자로 자동 줄바꿈되고, 4줄을 넘으면 <b>자동 스크롤</b>로 한 줄씩 내려가며 전체를 순서대로 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로 순환)</li>
+          <li>한 화면을 세로 전체(288px)로 꽉 채워 <b>기본 7줄(머리글 1 + 본문 6)</b> — 호스트가 실제 줄 수를 알려 주면 그 최대치를 쓰고, 폰에서 <b>자동(최대) / 5줄 / 6줄 / 7줄 / 8줄</b>로 바로 조절할 수 있습니다</li>
+          <li>긴 줄은 한글 약 27자(영문·숫자 섞이면 35~45자)로 자동 줄바꿈되고, 한 화면을 넘으면 <b>자동 스크롤</b>로 한 줄씩 내려가며 전체를 순서대로 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로 순환)</li>
           <li>기본 <b>보통 2.5초</b>당 1줄 · 폰에서 <b>느리게 4초 / 보통 2.5초 / 빠르게 1.5초</b>와 ON/OFF 선택 (기본 ON)</li>
-          <li>둘 다 있으면 위쪽 체크리스트 3줄(현재 페이지) + 아래쪽 최신 받아쓰기 3줄(✎) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
+          <li>둘 다 있으면 본문을 반으로 나눠 위쪽 체크리스트(현재 페이지) + 아래쪽 최신 받아쓰기(✎) (기본 3+3줄) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
           <li>새 문장이 들어오면 안경은 맨 아래(최신)로 바로 이동합니다</li>
         </ul>
         <h2>안경 조작법 (G2)</h2>
@@ -1138,7 +1204,7 @@ export function App() {
         </ul>
         <h2>📄 긴 글 · 피클 답변</h2>
         <ul>
-          <li>피클 채팅 답변을 복사해 <b>📄 긴 글</b> 카드에 붙여넣고 <b>안경으로 보내기</b> → 안경에 줄바꿈 그대로 띄우고 4줄을 넘으면 자동 스크롤로 끝까지 보여 줍니다</li>
+          <li>피클 채팅 답변을 복사해 <b>📄 긴 글</b> 카드에 붙여넣고 <b>안경으로 보내기</b> → 안경에 줄바꿈 그대로 띄우고 한 화면(기본 7줄)을 넘으면 자동 스크롤로 끝까지 보여 줍니다</li>
           <li>머리글은 <b>📄 제목 [2/5]</b> · 안경 한 번 탭 또는 <b>"닫아"</b>로 닫고 체크리스트로 복귀</li>
         </ul>
         <p className="muted small">
