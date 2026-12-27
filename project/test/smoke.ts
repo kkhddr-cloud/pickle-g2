@@ -1971,6 +1971,21 @@ async function main() {
   assert.equal(cl4[0], "📝 1 · 🎙자동", "the stored note is back on the glasses after 화면 켜")
   assert.equal(cl4[1], "📝 8721 난산")
 
+  // 17k) v1.4.0 — v1.3.0 저장값(기본 trigger)은 한 번만 smart로 옮기고, 이후 사용자가 고른 trigger는 유지.
+  const oldStored = {...s4, settings: {...s4.settings, dictateFilter: "trigger"}}
+  const f5 = fakeSession<Channels>({storage: {"pickleG2.state.v1": JSON.stringify(oldStored)}})
+  f5.connect(true, "Even Realities G2")
+  await startMiniapp(f5.session)
+  await f5.settled(20)
+  let s5 = (await f5.request("getState", {})) as AppState
+  assert.equal(s5.settings.dictateFilter, "smart", "v1.4.0: stored v1.3.0 default trigger migrates once to smart")
+  s5 = (await f5.request("setSettings", {settings: {...s5.settings, dictateFilter: "trigger"}})) as AppState
+  assert.equal(s5.settings.dictateFilter, "trigger", "user can still pick trigger")
+  await startMiniapp(f5.session)
+  await f5.settled(20)
+  s5 = (await f5.request("getState", {})) as AppState
+  assert.equal(s5.settings.dictateFilter, "trigger", "after the one-time migration an explicit trigger choice is kept")
+
   stopTimersForTest()
 
   console.log(

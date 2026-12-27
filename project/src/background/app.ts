@@ -63,6 +63,8 @@ import {
   type DictateCommand,
 } from "../shared/voice"
 
+/** v1.4.0 — v1.3.0의 기본값 trigger로 저장된 기존 사용자를 새 기본값 smart로 한 번 옮긴다. */
+const FILTER_MIGRATION_KEY = "pickleG2.filterMigrated.v14"
 const STORAGE_KEY = "pickleG2.state.v1"
 /** v1.1.0 — cow history DB JSON (phone-local only; never bundled or pushed). */
 const COWDB_KEY = "pickleG2.cowDb.v1"
@@ -934,6 +936,18 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
         if (notes.length >= MAX_NOTES) break
       }
     }
+    const settings = sanitizeSettings(parsed.settings ?? base.settings)
+    // v1.4.0 — one-time migration: v1.3.0's stored default was trigger; move it
+    // to the new default smart (목적·업무 명령만(자동)) unless the user picks again.
+    try {
+      const migrated = await s.storage.get(FILTER_MIGRATION_KEY)
+      if (!migrated) {
+        if (settings.dictateFilter === "trigger") settings.dictateFilter = DEFAULT_SETTINGS.dictateFilter
+        await s.storage.set(FILTER_MIGRATION_KEY, "1")
+      }
+    } catch {
+      // storage unavailable → keep the stored settings as they are
+    }
     state = {
       title: typeof parsed.title === "string" ? parsed.title : "",
       items,
@@ -944,7 +958,7 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       notesPages: 1,
       sourceId: typeof parsed.sourceId === "string" ? parsed.sourceId : null,
       notifications,
-      settings: sanitizeSettings(parsed.settings ?? base.settings),
+      settings,
       lastChecked: parsed.lastChecked && typeof parsed.lastChecked.id === "string" ? parsed.lastChecked : null,
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       pages: 1,

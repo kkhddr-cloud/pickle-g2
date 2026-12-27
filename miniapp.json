@@ -39,14 +39,14 @@
     }
   ],
   "bundle": {
-    "url": "io.github.kkhddr_cloud.pickle_g2-1.4.0-a6c1026e.zip",
-    "sha256": "a6c1026ea990aeba857ebfadd8e5fdde9813b99d4575f38d0c4462447739411c"
+    "url": "io.github.kkhddr_cloud.pickle_g2-1.4.0-78573435.zip",
+    "sha256": "785734356c63d34ecc09ad579a66dce3a3057df4929837c732936eb1f3152405"
   },
   "versions": [
     {
       "version": "1.4.0",
-      "url": "io.github.kkhddr_cloud.pickle_g2-1.4.0-a6c1026e.zip",
-      "sha256": "a6c1026ea990aeba857ebfadd8e5fdde9813b99d4575f38d0c4462447739411c"
+      "url": "io.github.kkhddr_cloud.pickle_g2-1.4.0-78573435.zip",
+      "sha256": "785734356c63d34ecc09ad579a66dce3a3057df4929837c732936eb1f3152405"
     },
     {
       "version": "1.3.0",
