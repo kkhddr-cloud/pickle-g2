@@ -1426,6 +1426,32 @@ async function main() {
   assert.match(st.lastVoice || "", /등록된 개체 없음/)
   await hear(fake, "닫아")
 
+  // v1.4.1 — 음성인식 오인식 발음("조회"→"좋해")도 개체 이력 조회로 동작한다.
+  await hear(fake, "8787 좋해")
+  st = await stateOf(fake)
+  assert.ok(st.history, '"8787 좋해" → lookup (v1.4.1 misheard 조회)')
+  assert.equal(st.history?.n, "8787", '"8787 좋해" looks up 8787')
+  assert.equal(st.history?.total, 0)
+  assert.deepEqual(frameText(fake).lines, ["🐂 8787 · 이력", "🐂 8787 · 등록된 개체 없음", "(탭 = 목록 복귀)"], "misheard lookup renders the history overlay")
+  await hear(fake, "닫아")
+  await hear(fake, "좋해 3745")
+  st = await stateOf(fake)
+  assert.equal(st.history?.n, "3745", '"좋해 3745" → lookup 3745')
+  assert.equal(st.notes.length, 0, "misheard lookup is not stored as a note")
+  await hear(fake, "닫아")
+  await hear(fake, "조희 4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, '"조희 4496" → lookup finds 4496')
+  await hear(fake, "닫아")
+  await hear(fake, "3745 조혜")
+  st = await stateOf(fake)
+  assert.equal(st.history?.n, "3745", '"3745 조혜" → lookup')
+  await hear(fake, "닫아")
+  await hear(fake, "이녁 4496")
+  st = await stateOf(fake)
+  assert.equal(st.history?.total, 1, '"이녁 4496" → lookup (misheard 이력)')
+  await hear(fake, "닫아")
+
   // 이력 화면에서 다른 명령(3157 완료) → 화면을 닫고 보드에서 그대로 처리
   await hear(fake, "이력 4496")
   st = await stateOf(fake)
@@ -1533,6 +1559,19 @@ async function main() {
   assert.equal(parseCowLookup("3745 완료"), null, "a check command is not a lookup")
   assert.equal(parseCowLookup("기록 3745 1624"), null, "dictation with a wake word is not a lookup")
   assert.equal(parseCowLookup("3745 1624"), null, "two numbers in a dictation line are not a lookup")
+  // v1.4.1 — "조회" 오인식 발음(좋해·조해·조희·조혜·조에·조웨)과 "이력" 오인식(이녁·이려)도 명시적 조회
+  for (const w of ["좋해", "조해", "조희", "조혜", "조에", "조웨", "조히"]) {
+    assert.deepEqual(parseCowLookup(`8787 ${w}`), {number: "8787", farm: null, explicit: true}, `"8787 ${w}" → lookup (misheard 조회)`)
+    assert.deepEqual(parseCowLookup(`${w} 3745`), {number: "3745", farm: null, explicit: true}, `"${w} 3745" → lookup (misheard 조회)`)
+  }
+  for (const w of ["이녁", "이려", "이렉"]) {
+    assert.deepEqual(parseCowLookup(`${w} 3745`), {number: "3745", farm: null, explicit: true}, `"${w} 3745" → lookup (misheard 이력)`)
+  }
+  assert.deepEqual(parseCowLookup("검새 3745"), {number: "3745", farm: null, explicit: true}, "misheard 검색")
+  assert.deepEqual(parseCowLookup("차자 3745"), {number: "3745", farm: null, explicit: true}, "misheard 찾아")
+  assert.equal(parseCowLookup("3745 좋아해"), null, "일상어 좋아해 is NOT a lookup")
+  assert.equal(parseCowLookup("좋아해 3745"), null, "좋아해 with a bare number is not a lookup")
+  assert.equal(parseCowLookup("좋해"), null, "misheard word alone (no number) is not a lookup")
   assert.equal(isHistoryClose("닫아"), true)
   assert.equal(isHistoryClose("목록"), true)
   assert.equal(isHistoryClose("체크리스트"), true)
@@ -1993,7 +2032,7 @@ async function main() {
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.4.0 voice header flash 🎙/필터됨 + 📝 rows + smart default 목적·업무 명령만 + 기록 명령어 앞·뒤·중간 + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 voice header flash 🎙/필터됨 + 📝 rows + smart default 목적·업무 명령만 + 기록 명령어 앞·뒤·중간 + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 
