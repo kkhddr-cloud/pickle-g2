@@ -57,17 +57,22 @@ import {parseCowDb, searchCows, todayISO} from "../src/shared/cowdb"
 import {
   classifyDictation,
   dictationNumbers,
+  extractSortNumber,
   filterDictation,
   formatScheduleNote,
+  isGroupDivider,
   isHistoryClose,
   isMemoCommand,
   isNavigationChatter,
   isScheduleCommand,
   isScrollCommand,
+  isSortCommand,
   matchDictationCommand,
   normalizeDictation,
   parseCowLookup,
   parseFarmCommand,
+  parseSortCommand,
+  sortChecklistByNumber,
   stripRecordCommands,
 } from "../src/shared/voice"
 import {HEADER_MAX_UNITS, LINE_MAX_UNITS, scrollInfoFor, textWidth as emWidth, wrapText} from "../src/shared/scroll"
@@ -2629,6 +2634,257 @@ async function main() {
   assert.equal(s9.notes.length, 0)
   await f9.request("clearMemos", {})
   await f9.request("clearLookups", {})
+  stopTimersForTest()
+
+  // 21) v1.6.1 — 음성 "정렬" / "원래대로" (4자리 개체번호 오름차순 · === 구분선 유지) · 폰 버튼 RPC.
+  // 21a) 단위 검증 — 명령 인식(오인식 정열 포함) · 숫자 추출(소 태그 가운데 4자리) · 그룹별 정렬.
+  assert.equal(parseSortCommand("정렬"), "sort", "v1.6.1: 정렬 → sort")
+  assert.equal(parseSortCommand("정렬해"), "sort")
+  assert.equal(parseSortCommand("정렬해줘"), "sort")
+  assert.equal(parseSortCommand("번호 정렬"), "sort")
+  assert.equal(parseSortCommand("번호순"), "sort")
+  assert.equal(parseSortCommand("번호순으로 정렬해줘"), "sort")
+  assert.equal(parseSortCommand("오름차순"), "sort")
+  assert.equal(parseSortCommand("숫자 정렬"), "sort")
+  assert.equal(parseSortCommand("정열"), "sort", "v1.6.1: STT variant 정열 → sort")
+  assert.equal(parseSortCommand("번호 정열해줘"), "sort")
+  assert.equal(parseSortCommand("원래대로"), "restore")
+  assert.equal(parseSortCommand("정렬 취소"), "restore", "v1.6.1: 정렬 취소 → restore (not sort)")
+  assert.equal(parseSortCommand("순서 복구"), "restore")
+  assert.equal(parseSortCommand("3745 완료"), null)
+  assert.equal(parseSortCommand("오늘 날씨"), null)
+  assert.equal(matchDictationCommand("정렬해줘"), "sortChecklist", "v1.6.1: 정렬 is a control command")
+  assert.equal(matchDictationCommand("번호순으로 정렬해줘"), "sortChecklist")
+  assert.equal(matchDictationCommand("원래대로"), "restoreOrder")
+  assert.equal(matchDictationCommand("정렬 취소"), "restoreOrder")
+  assert.equal(isSortCommand(matchDictationCommand("정렬")), true)
+  assert.equal(classifyDictation("정렬해줘", "smart"), null, "v1.6.1: 정렬 is never dictation (smart)")
+  assert.equal(classifyDictation("원래대로", "smart"), null, "v1.6.1: 원래대로 is never dictation (smart)")
+  assert.equal(isMemoCommand("정렬해줘"), false, "v1.6.1: 정렬 is not a memo command")
+  assert.equal(extractSortNumber("1723 0725 0"), 725, "v1.6.1: cow tag sorts by its middle 4 digits (cowdb mid4)")
+  assert.equal(extractSortNumber("☐ 1동 · 0750"), 750, "v1.6.1: leading text + number sorts by that number")
+  assert.equal(extractSortNumber("8787"), 8787)
+  assert.equal(extractSortNumber("0043"), 43)
+  assert.equal(extractSortNumber("=== 1동 ==="), null, "v1.6.1: group divider has no sort number")
+  assert.equal(extractSortNumber("수정 소독"), null)
+  assert.equal(isGroupDivider("=== 1동 ==="), true)
+  assert.equal(isGroupDivider("=== 김재연 ==="), true)
+  assert.equal(isGroupDivider("8787 수정"), false)
+  const unitSorted = sortChecklistByNumber([
+    {text: "=== 1동 ==="},
+    {text: "5042 수정"},
+    {text: "0043 감정"},
+    {text: "메모 항목"},
+    {text: "2008 수정"},
+    {text: "=== 김재연 ==="},
+    {text: "0750 수정"},
+    {text: "1723 0725 0"},
+    {text: "없는 번호"},
+  ])
+  assert.deepEqual(
+    unitSorted.items.map((i) => i.text),
+    [
+      "=== 1동 ===",
+      "0043 감정",
+      "2008 수정",
+      "5042 수정",
+      "메모 항목",
+      "=== 김재연 ===",
+      "1723 0725 0",
+      "0750 수정",
+      "없는 번호",
+    ],
+    "v1.6.1: sort each === group ascending (0043 < 0725 < 0750 < 2008 < 5042), dividers stay, non-numeric at group end",
+  )
+  assert.equal(unitSorted.numbered, 5)
+  assert.equal(unitSorted.changed, true)
+
+  // 21b) 안경 음성 "정렬" → 즉시 재정렬 · 2.5초 머리글 배너 · 받아쓰기/메모/조회 어디에도 안 남음
+  const list10 = [
+    "=== 1동 ===",
+    "5042 수정",
+    "0043 감정",
+    "메모 항목",
+    "2008 수정",
+    "=== 김재연 ===",
+    "0750 수정",
+    "1723 0725 0",
+  ].join("\n")
+  const sorted10 = [
+    "=== 1동 ===",
+    "0043 감정",
+    "2008 수정",
+    "5042 수정",
+    "메모 항목",
+    "=== 김재연 ===",
+    "1723 0725 0",
+    "0750 수정",
+  ]
+  const f10 = fakeSession<Channels>()
+  f10.connect(true, "Even Realities G2")
+  await startMiniapp(f10.session)
+  await f10.settled(20)
+  setCapabilities(f10, G2_CAPS)
+  await f10.settled(20)
+  await f10.request("clearAll", {})
+  await f10.request("clearNotes", {})
+  await f10.request("clearMemos", {})
+  await f10.request("clearLookups", {})
+  let s10 = (await f10.request("setText", {text: list10, title: "여성일"})) as AppState
+  s10 = (await f10.request("setSettings", {
+    settings: {...s10.settings, autoScroll: false, dictateFilter: "smart", dictateEnabled: true, voiceControl: true, screenRows: "auto"},
+  })) as AppState
+  const orig10 = s10.items.map((i) => i.text)
+  const origIds10 = s10.items.map((i) => i.id)
+  assert.deepEqual(orig10, list10.split("\n"), "v1.6.1: pasted order before sorting")
+  assert.equal(s10.originalOrder ?? null, null, "v1.6.1: new list has no pre-sort snapshot yet")
+  const item0043 = s10.items.find((i) => i.text === "0043 감정") as {id: string}
+  await f10.request("toggleItem", {id: item0043.id})
+  let renders10 = renderCalls(f10).length
+  await hear(f10, "정렬해줘")
+  assert.ok(renderCalls(f10).length > renders10, "v1.6.1: 정렬 re-renders the glasses immediately")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), sorted10, "v1.6.1: voice 정렬해줘 sorts ascending inside each group")
+  assert.equal(s10.items.find((i) => i.text === "0043 감정")?.done, true, "v1.6.1: done marks carry through the sort")
+  assert.deepEqual(s10.originalOrder, origIds10, "v1.6.1: original pasted order is kept for 원래대로")
+  assert.equal(s10.notes.length, 0, "v1.6.1: 정렬 is never stored as dictation")
+  assert.equal(s10.memos.length, 0, "v1.6.1: 정렬 is never stored as a memo")
+  assert.equal(s10.lookupHistory.length, 0, "v1.6.1: 정렬 is never a lookup")
+  assert.equal(s10.history ?? null, null)
+  assert.equal(board(f10).lines[0], "✓ 숫자 오름차순 정렬", "v1.6.1: 2.5s header flash confirms the sort")
+  assert.equal(board(f10).lines[1], "□ === 1동 ===", "v1.6.1: divider stays in place on the glasses")
+  assert.equal(board(f10).lines[2], "✓ 0043 감정", "v1.6.1: first sorted item shows right after the divider")
+  assert.match(s10.lastVoice || "", /숫자 오름차순 정렬/, "v1.6.1: phone feedback names the sort")
+  await expireVoiceFlashForTest()
+  await f10.settled(20)
+  assert.equal(board(f10).lines[0], "여성일 · ✓ 1/8 · 📝 0 · 🎙자동", "v1.6.1: normal header returns after the sort banner")
+
+  // 21c) "원래대로" → 붙여넣은 순서 그대로 복구 (체크 상태 유지), 받아쓰기 없음
+  renders10 = renderCalls(f10).length
+  await hear(f10, "원래대로")
+  assert.ok(renderCalls(f10).length > renders10, "v1.6.1: 원래대로 re-renders the glasses immediately")
+  assert.equal(board(f10).lines[0], "✓ 원래 순서로 복구", "v1.6.1: restore flash banner")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), orig10, "v1.6.1: 원래대로 restores the pasted order")
+  assert.equal(s10.items.find((i) => i.text === "0043 감정")?.done, true, "v1.6.1: done mark survives the restore")
+  assert.equal(s10.originalOrder ?? null, null, "v1.6.1: snapshot is cleared after restore")
+  assert.equal(s10.notes.length, 0, "v1.6.1: 원래대로 is never stored as dictation")
+  assert.equal(s10.memos.length, 0)
+  assert.match(s10.lastVoice || "", /원래 순서로 복구/)
+  await expireVoiceFlashForTest()
+  await f10.settled(20)
+
+  // 21d) 여러 번 정렬해도 처음 붙여넣은 순서를 덮어쓰지 않는다 · "정렬 취소" · "순서 복구"
+  await hear(f10, "번호 정렬")
+  await hear(f10, "오름차순")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), sorted10, "v1.6.1: sorting twice keeps the list sorted")
+  await hear(f10, "정렬 취소")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), orig10, "v1.6.1: repeated sorts do not overwrite the original order (정렬 취소 → pasted order)")
+  await hear(f10, "정렬해")
+  await hear(f10, "순서 복구")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), orig10, "v1.6.1: 순서 복구 restores too")
+
+  // 21e) STT 오인식 정열 · 바닥 변형(번호순 · 숫자 정렬) 모두 정렬
+  for (const phrase10 of ["번호순", "숫자 정렬", "정열"]) {
+    await hear(f10, phrase10)
+    s10 = await stateOf(f10)
+    assert.deepEqual(s10.items.map((i) => i.text), sorted10, `v1.6.1: "${phrase10}" sorts the checklist`)
+    await hear(f10, "원래대로")
+    s10 = await stateOf(f10)
+    assert.deepEqual(s10.items.map((i) => i.text), orig10, `v1.6.1: 원래대로 after "${phrase10}"`)
+  }
+
+  // 21f) 복구할 순서가 없을 때 "원래대로" → 안내만, 렌더 없음
+  renders10 = renderCalls(f10).length
+  await hear(f10, "원래대로")
+  assert.equal(renderCalls(f10).length, renders10, "v1.6.1: nothing to restore → no glasses render")
+  s10 = await stateOf(f10)
+  assert.match(s10.lastVoice || "", /복구할 원래 순서 없음/)
+  assert.deepEqual(s10.items.map((i) => i.text), orig10)
+
+  // 21g) 🎙 전부 받아쓰기(all)에서도 "정렬" · "원래대로" 는 받아쓰기로 저장되지 않고, interim 미리보기도 없음
+  s10 = (await f10.request("setSettings", {settings: {...s10.settings, dictateFilter: "all"}})) as AppState
+  renders10 = renderCalls(f10).length
+  await hear(f10, "정렬해줘", false)
+  assert.equal(renderCalls(f10).length, renders10, "v1.6.1: 정렬 interim never previews on the glasses (even in all filter)")
+  await hear(f10, "정렬해줘")
+  await hear(f10, "원래대로")
+  s10 = await stateOf(f10)
+  assert.equal(s10.notes.length, 0, "v1.6.1: all filter still never stores 정렬/원래대로 as dictation")
+  assert.equal(s10.memos.length, 0)
+  assert.deepEqual(s10.items.map((i) => i.text), orig10)
+  s10 = (await f10.request("setSettings", {settings: {...s10.settings, dictateFilter: "smart"}})) as AppState
+  await expireVoiceFlashForTest()
+  await f10.settled(20)
+
+  // 21h) 폰 버튼 RPC — sortChecklist · restoreOrder
+  renders10 = renderCalls(f10).length
+  s10 = (await f10.request("sortChecklist", {})) as AppState
+  assert.ok(renderCalls(f10).length > renders10, "v1.6.1: sortChecklist button re-renders the glasses")
+  assert.deepEqual(s10.items.map((i) => i.text), sorted10, "v1.6.1: sortChecklist RPC sorts")
+  assert.deepEqual(s10.originalOrder, origIds10, "v1.6.1: sortChecklist keeps the original order")
+  assert.equal(board(f10).lines[0], "✓ 숫자 오름차순 정렬")
+  s10 = (await f10.request("restoreOrder", {})) as AppState
+  assert.deepEqual(s10.items.map((i) => i.text), orig10, "v1.6.1: restoreOrder RPC restores")
+  assert.equal(s10.originalOrder ?? null, null)
+  assert.equal(board(f10).lines[0], "✓ 원래 순서로 복구")
+
+  // 21i) 새 목록 붙여넣기 · "새로 시작" 은 정렬 전 순서를 비운다
+  await hear(f10, "정렬")
+  s10 = await stateOf(f10)
+  assert.ok((s10.originalOrder?.length || 0) > 0, "v1.6.1: sorted list has a snapshot")
+  s10 = (await f10.request("setText", {text: "8787 수정\n0043 감정", title: "새 목록"})) as AppState
+  assert.equal(s10.originalOrder ?? null, null, "v1.6.1: new list paste clears the pre-sort snapshot")
+  const newListIds10 = s10.items.map((i) => i.id)
+  await hear(f10, "정렬")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), ["0043 감정", "8787 수정"], "v1.6.1: new list sorts")
+  assert.deepEqual(s10.originalOrder, newListIds10, "v1.6.1: snapshot is the new list order")
+  await hear(f10, "다 지워")
+  s10 = await stateOf(f10)
+  assert.equal(s10.items.length, 0)
+  assert.equal(s10.originalOrder ?? null, null, "v1.6.1: 새로 시작 clears the pre-sort snapshot")
+  await expireVoiceFlashForTest()
+  await f10.settled(20)
+
+  // 21j) 번호 없는 목록 · 빈 목록 → 안내만 (원래 순서 유지, 렌더 없음)
+  s10 = (await f10.request("setText", {text: "수정 소독\n약국 들르기", title: "번호 없음"})) as AppState
+  renders10 = renderCalls(f10).length
+  await hear(f10, "정렬")
+  assert.equal(renderCalls(f10).length, renders10, "v1.6.1: no numbered items → no glasses render")
+  s10 = await stateOf(f10)
+  assert.deepEqual(s10.items.map((i) => i.text), ["수정 소독", "약국 들르기"], "v1.6.1: unnumbered list stays in order")
+  assert.equal(s10.originalOrder ?? null, null)
+  assert.match(s10.lastVoice || "", /정렬할 번호 없음/)
+  assert.equal(s10.notes.length, 0)
+  await f10.request("clearAll", {})
+  await hear(f10, "정렬")
+  s10 = await stateOf(f10)
+  assert.match(s10.lastVoice || "", /정렬할 체크리스트 없음/)
+
+  // 21k) 정렬 전 순서는 저장되어 재시작 후에도 "원래대로" 로 복구된다
+  s10 = (await f10.request("setText", {text: "8787 수정\n0043 감정", title: "재시작"})) as AppState
+  await hear(f10, "정렬")
+  const persisted10 = JSON.parse(f10.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(persisted10.originalOrder?.length, 2, "v1.6.1: pre-sort snapshot is persisted in state storage")
+  const f11 = fakeSession<Channels>({storage: {"pickleG2.state.v1": JSON.stringify(persisted10)}})
+  f11.connect(true, "Even Realities G2")
+  await startMiniapp(f11.session)
+  await f11.settled(20)
+  setCapabilities(f11, G2_CAPS)
+  await f11.settled(20)
+  let s11 = (await f11.request("getState", {})) as AppState
+  assert.deepEqual(s11.items.map((i) => i.text), ["0043 감정", "8787 수정"], "v1.6.1: sorted order survives a restart")
+  assert.equal(s11.originalOrder?.length, 2, "v1.6.1: originalOrder survives a restart")
+  await hear(f11, "원래대로")
+  s11 = await stateOf(f11)
+  assert.deepEqual(s11.items.map((i) => i.text), ["8787 수정", "0043 감정"], "v1.6.1: 원래대로 works after a restart")
+  await expireVoiceFlashForTest()
+  await f11.settled(20)
+  await f11.request("clearAll", {})
 
   stopTimersForTest()
 
@@ -2637,7 +2893,7 @@ async function main() {
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.6.0 메모 … separate memo collection 🗒 + 🔍 lookup history; v1.5.1 glasses never show chatter; v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.6.1 음성 정렬/원래대로 · 번호 오름차순 · === 그룹 유지; v1.6.0 메모 … separate memo collection 🗒 + 🔍 lookup history; v1.5.1 glasses never show chatter; v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 

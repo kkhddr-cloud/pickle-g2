@@ -242,6 +242,26 @@ h2 {
   gap: 8px;
 }
 
+/* v1.6.1 — checklist header: 번호순 정렬 / 원래대로 buttons */
+.card-head.checklist-head {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.head-actions .small-btn {
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
 .muted {
   color: var(--muted);
 }

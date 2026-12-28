@@ -192,6 +192,11 @@ export interface AppState {
   notes: DictationNote[]
   /** v1.6.0 — "메모 …" command lines, oldest first (separate from farm notes). */
   memos: MemoNote[]
+  /**
+   * v1.6.1 — item ids in the order the list was pasted (kept from the first "정렬"
+   * until "원래대로", a new list paste or "새로 시작"). null = no sort snapshot.
+   */
+  originalOrder?: string[] | null
   /** v1.6.0 — cow lookup log, newest first (persisted; 🔍 조회 내역). */
   lookupHistory: LookupEntry[]
   /** 0 = newest window (last N lines, auto-scroll), 1 = the chunk before it … */
@@ -240,6 +245,10 @@ export interface Channels {
   setText: Rpc<{text: string; title?: string}, AppState>
   toggleItem: Rpc<{id: string}, AppState>
   removeItem: Rpc<{id: string}, AppState>
+  /** v1.6.1 — sort checklist items ascending by cow number (=== group dividers stay in place). */
+  sortChecklist: Rpc<Record<string, never>, AppState>
+  /** v1.6.1 — restore the order saved before the first sort. */
+  restoreOrder: Rpc<Record<string, never>, AppState>
   setPage: Rpc<{page: number}, AppState>
   setVisible: Rpc<{visible: boolean}, AppState>
   clearAll: Rpc<Record<string, never>, AppState>

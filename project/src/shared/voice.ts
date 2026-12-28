@@ -39,6 +39,8 @@ export type DictateCommand =
   | "scrollOn"
   | "scrollNext"
   | "scrollTop"
+  | "sortChecklist"
+  | "restoreOrder"
   | null
 
 export interface VoiceResult {
@@ -270,6 +272,84 @@ export function isScrollCommand(cmd: DictateCommand): cmd is "scrollOff" | "scro
   return cmd === "scrollOff" || cmd === "scrollOn" || cmd === "scrollNext" || cmd === "scrollTop"
 }
 
+// v1.6.1 — 체크리스트 정렬 제어 (안경 음성 · 폰 버튼).
+//  - "정렬" 계열: 정렬 · 정렬해 · 정렬해줘 · 번호 정렬 · 번호순 · 오름차순 · 숫자 정렬 (+ STT 오인식 "정열")
+//  - "원래대로" 계열: 원래대로 · 정렬 취소 · 순서 복구
+const SORT_CHECKLIST_PHRASES = [
+  "정렬",
+  "정렬해",
+  "정렬해줘",
+  "정렬해줘요",
+  "정렬해주세요",
+  "정렬해라",
+  "정렬좀",
+  "정렬시켜",
+  "정렬시켜줘",
+  "번호정렬",
+  "번호정렬해",
+  "번호정렬해줘",
+  "번호순",
+  "번호순으로",
+  "번호순서",
+  "번호순서대로",
+  "숫자정렬",
+  "숫자정렬해줘",
+  "오름차순",
+  "오름차순으로",
+  "오름차순정렬",
+  "오름차순으로정렬",
+  // STT 오인식: "정렬" → "정열"
+  "정열",
+  "정열해",
+  "정열해줘",
+  "번호정열",
+  "숫자정열",
+  "오름차순정열",
+]
+const RESTORE_ORDER_PHRASES = [
+  "원래대로",
+  "원래대로해",
+  "원래대로해줘",
+  "원래순서",
+  "원래순서로",
+  "원래순서대로",
+  "정렬취소",
+  "정렬취소해",
+  "정렬취소해줘",
+  "정렬해제",
+  "정렬되돌려",
+  "정렬되돌리기",
+  "순서복구",
+  "순서복구해",
+  "순서복구해줘",
+  "순서되돌려",
+  "초기순서",
+  "처음순서",
+]
+
+function sortCommandOfCompact(compact: string): "sort" | "restore" | null {
+  if (!compact) return null
+  // "정렬 취소" 는 복구 — 정렬보다 먼저 본다.
+  if (matchesCmd(compact, RESTORE_ORDER_PHRASES)) return "restore"
+  if (matchesCmd(compact, SORT_CHECKLIST_PHRASES)) return "sort"
+  if (compact.length <= 14) {
+    if (compact.indexOf("정렬") !== -1 || compact.indexOf("정열") !== -1) return "sort"
+    if (compact.indexOf("번호순") !== -1 || compact.indexOf("오름차순") !== -1) return "sort"
+  }
+  return null
+}
+
+/** v1.6.1 — "정렬" / "원래대로" checklist order control command, or null. */
+export function parseSortCommand(raw: string): "sort" | "restore" | null {
+  const {compact} = compactOf(raw)
+  return sortCommandOfCompact(compact)
+}
+
+/** v1.6.1 — is this control command a checklist sort / restore command? */
+export function isSortCommand(cmd: DictateCommand): cmd is "sortChecklist" | "restoreOrder" {
+  return cmd === "sortChecklist" || cmd === "restoreOrder"
+}
+
 /**
  * Command phrases are matched against the space-free utterance. Short single
  * words ("지워", "삭제") must be the whole utterance; longer phrases may carry
@@ -302,6 +382,10 @@ export function matchDictationCommand(raw: string): DictateCommand {
   // v1.0.6: "메모 보내" carries the wake word 메모 → must match here before dictation.
   if (matchesCmd(compact, SHARE_PHRASES)) return "shareNotes"
   if (matchesCmd(compact, CLEAR_BOARD_PHRASES)) return "clearBoard"
+  // v1.6.1 — checklist order controls (never stored as dictation/memo/lookup).
+  const sortCmd = sortCommandOfCompact(compact)
+  if (sortCmd === "restore") return "restoreOrder"
+  if (sortCmd === "sort") return "sortChecklist"
   // v1.2.0 — scroll controls. Page commands ("다음 페이지") win over bare "다음".
   if (matchesCmd(compact, NEXT_PHRASES)) return "nextPage"
   if (matchesCmd(compact, PREV_PHRASES)) return "prevPage"
@@ -1008,6 +1092,92 @@ const HISTORY_CLOSE_PHRASES = [
   "그만",
   "화면닫아",
 ]
+
+// ---------------------------------------------------------------------------
+// v1.6.1 — 체크리스트 번호순 정렬 · 원래 순서 복구
+// ---------------------------------------------------------------------------
+
+/** v1.6.1 — `=== 1동 ===` / `=== 김재연 ===` group divider line inside a checklist. */
+export function isGroupDivider(text: string): boolean {
+  const t = (text || "").trim()
+  if (t.length < 7 || !/^={2,}/.test(t) || !/={2,}$/.test(t)) return false
+  const inner = t.replace(/^=+/, "").replace(/=+$/, "").trim()
+  return inner.length > 0 && inner.replace(/=/g, "").trim().length > 0
+}
+
+/**
+ * v1.6.1 — the number a checklist item sorts by.
+ *  - cow ear tag "1723 0725 0": the middle 4 digits are the 개체번호 (same as cowdb mid4) → 725
+ *  - "☐ 1동 · 0750" / "2008 수정" / "8787": the first 3–4 digit number in the line → 750 / 2008 / 8787
+ *  - divider lines ("=== 1동 ===") and lines without a 3–4 digit number → null
+ */
+export function extractSortNumber(text: string): number | null {
+  const raw = (text || "").trim()
+  if (!raw || isGroupDivider(raw)) return null
+  // Leading checkbox / bullet mark (☐ · [ ] · ✓) is not part of the number.
+  const body = raw.replace(/^(?:[-*•·▪◦]\s*)?(?:\[[^\]]{0,2}\]\s*|[☐□○◻◇☑✓✔■●]\s*)/, "")
+  const parts = body.split(/\s+/).filter(Boolean)
+  // Cow ear tag "1723 0725 0" → the second (middle) 4-digit group.
+  if (parts.length >= 2) {
+    const first = parts[0] as string
+    const second = parts[1] as string
+    if (/^\d{3,4}$/.test(first) && /^\d{4}$/.test(second)) return Number(second)
+  }
+  // Otherwise the first 3–4 digit number anywhere in the line.
+  const re = /\d+/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(body))) {
+    const n = m[0]
+    if (n.length >= 3 && n.length <= 4) return Number(n)
+  }
+  return null
+}
+
+export interface ChecklistSortResult<T> {
+  items: T[]
+  /** Items that had a sortable number. */
+  numbered: number
+  /** True when the resulting order differs from the input order. */
+  changed: boolean
+}
+
+/**
+ * v1.6.1 — sort checklist items in ascending numeric order (0043 < 0750 < 2008 < 5042).
+ * `=== 1동 ===` / `=== 김재연 ===` divider lines stay exactly where they are and only the
+ * items inside each group are sorted. Non-numeric items in a group go to that group's
+ * end, keeping their original relative order (stable sort).
+ */
+export function sortChecklistByNumber<T extends {text: string}>(items: T[]): ChecklistSortResult<T> {
+  const src = Array.isArray(items) ? items : []
+  const out: T[] = []
+  let numbered = 0
+  let changed = false
+  let i = 0
+  while (i < src.length) {
+    const item = src[i] as T
+    if (isGroupDivider(item.text)) {
+      out.push(item)
+      i += 1
+      continue
+    }
+    const block: T[] = []
+    while (i < src.length && !isGroupDivider((src[i] as T).text)) {
+      block.push(src[i] as T)
+      i += 1
+    }
+    const rows = block.map((it, idx) => ({it, idx, n: extractSortNumber(it.text)}))
+    const numeric = rows.filter((r): r is {it: T; idx: number; n: number} => r.n !== null)
+    numbered += numeric.length
+    numeric.sort((a, b) => a.n - b.n || a.idx - b.idx)
+    const others = rows.filter((r) => r.n === null)
+    const ordered = [...numeric, ...others].map((r) => r.it)
+    for (let k = 0; k < ordered.length; k++) {
+      if (ordered[k] !== block[k]) changed = true
+    }
+    for (const it of ordered) out.push(it)
+  }
+  return {items: out, numbered, changed}
+}
 
 export function isHistoryClose(raw: string): boolean {
   const {compact} = compactOf(raw)

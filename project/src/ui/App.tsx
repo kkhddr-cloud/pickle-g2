@@ -65,6 +65,14 @@ export function App() {
   const [pasteTitle, setPasteTitle] = useState("")
   const [pasteText, setPasteText] = useState("")
   const [confirmClear, setConfirmClear] = useState(false)
+  // v1.6.1 — 번호순 정렬 / 원래대로
+  const hasOriginalOrder = Array.isArray(state?.originalOrder) && (state?.originalOrder?.length || 0) > 0
+  const sortChecklist = (): void => {
+    void run(mentra.request("sortChecklist", {}))
+  }
+  const restoreOrder = (): void => {
+    void run(mentra.request("restoreOrder", {}))
+  }
   const [confirmClearNotes, setConfirmClearNotes] = useState(false)
   const [confirmClearMemos, setConfirmClearMemos] = useState(false)
   const [confirmClearLookups, setConfirmClearLookups] = useState(false)
@@ -598,8 +606,30 @@ export function App() {
 
       {/* ── 1) 체크리스트 ─────────────────────────────────────── */}
       <section className="card">
-        <div className="card-head">
+        <div className="card-head checklist-head">
           <h2>{s.title || "체크리스트"}</h2>
+          {total > 0 ? (
+            <div className="head-actions" role="group" aria-label="번호순 정렬">
+              <button
+                type="button"
+                className="btn ghost small-btn"
+                disabled={total < 2}
+                title="4자리 개체번호 오름차순으로 정렬 (=== 구분선은 그대로)"
+                onClick={sortChecklist}
+              >
+                번호순 정렬
+              </button>
+              <button
+                type="button"
+                className="btn ghost small-btn"
+                disabled={!hasOriginalOrder}
+                title="정렬하기 전에 붙여넣은 순서로 되돌리기"
+                onClick={restoreOrder}
+              >
+                원래대로
+              </button>
+            </div>
+          ) : null}
           <span className="muted small">
             {total === 0
               ? "목록 없음"

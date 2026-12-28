@@ -64,7 +64,9 @@ import {
   normalizeDictation,
   parseCowLookup,
   parseFarmCommand,
+  parseSortCommand,
   parseVoice,
+  sortChecklistByNumber,
   type DictateCommand,
 } from "../shared/voice"
 
@@ -145,6 +147,7 @@ function freshState(): AppState {
     notesPages: 1,
     sourceId: null,
     notifications: [],
+    originalOrder: null,
     settings: defaultSettings(),
     lastChecked: null,
     updatedAt: Date.now(),
@@ -204,6 +207,8 @@ interface VoiceFlash {
   until: number
 }
 const VOICE_FLASH_INTERIM_MS = 4000
+/** v1.6.1 — "✓ 숫자 오름차순 정렬" / "✓ 원래 순서로 복구" banner duration (2.5s). */
+const SORT_FLASH_MS = 2500
 let voiceFlash: VoiceFlash | null = null
 let voiceFlashTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -902,6 +907,19 @@ function sanitizeStringList(value: unknown, fallback: string[]): string[] {
   return out
 }
 
+/** v1.6.1 — keep the stored pre-sort item id order only when it still matches current items. */
+function sanitizeOriginalOrder(value: unknown, items: ChecklistItem[]): string[] | null {
+  if (!Array.isArray(value) || items.length === 0) return null
+  const known = new Set<string>()
+  for (const it of items) known.add(it.id)
+  const out: string[] = []
+  for (const v of value) {
+    if (typeof v !== "string" || !known.has(v) || out.indexOf(v) !== -1) continue
+    out.push(v)
+  }
+  return out.length > 1 ? out : null
+}
+
 function sanitizeSettings(value: unknown): Settings {
   const v = (value && typeof value === "object" ? value : {}) as Partial<Settings>
   const filter: DictateFilter =
@@ -1033,6 +1051,8 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       sourceId: typeof parsed.sourceId === "string" ? parsed.sourceId : null,
       notifications,
       settings,
+      // v1.6.1 — pasted order before "정렬" so "원래대로" can restore it.
+      originalOrder: sanitizeOriginalOrder(parsed.originalOrder, items),
       lastChecked: parsed.lastChecked && typeof parsed.lastChecked.id === "string" ? parsed.lastChecked : null,
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       pages: 1,
@@ -1097,6 +1117,8 @@ function setItemsFromParsed(
   }))
   state.title = title
   state.sourceId = sourceId
+  // v1.6.1 — a new list paste/notification starts from its own order (no old pre-sort copy).
+  state.originalOrder = null
   state.page = 0
   state.visible = true
   state.lastChecked = null
@@ -1195,6 +1217,91 @@ function toggleVisible(): void {
   state.visible = !state.visible
   if (state.visible) retryCount = 0
   void sync()
+}
+
+// ---------------------------------------------------------------------------
+// v1.6.1 — checklist order controls ("정렬" / "원래대로")
+// ---------------------------------------------------------------------------
+
+/**
+ * Sort the checklist by the 4-digit cow number (ascending). The pasted order is
+ * kept once in state.originalOrder (until "원래대로", new paste or "새로 시작")
+ * so repeated sorts never overwrite it.
+ */
+function applyChecklistSort(): {ok: boolean; numbered: number; changed: boolean} {
+  if (state.items.length === 0) return {ok: false, numbered: 0, changed: false}
+  const res = sortChecklistByNumber(state.items)
+  if (res.numbered === 0) return {ok: false, numbered: 0, changed: false}
+  if (!state.originalOrder || state.originalOrder.length === 0) {
+    state.originalOrder = state.items.map((it) => it.id)
+  }
+  state.items = res.items
+  state.page = 0
+  resetScroll()
+  return {ok: true, numbered: res.numbered, changed: res.changed}
+}
+
+/** Restore the order kept in state.originalOrder; items checked/deleted afterwards keep their state. */
+function applyChecklistRestore(): boolean {
+  const order = state.originalOrder
+  if (!order || order.length === 0) return false
+  const pending = new Map<string, ChecklistItem>()
+  for (const it of state.items) pending.set(it.id, it)
+  const restored: ChecklistItem[] = []
+  for (const id of order) {
+    const it = pending.get(id)
+    if (it) {
+      restored.push(it)
+      pending.delete(id)
+    }
+  }
+  // Items that somehow are not in the saved order stay at the end.
+  for (const it of state.items) {
+    if (pending.has(it.id)) restored.push(it)
+  }
+  state.items = restored
+  state.originalOrder = null
+  state.page = 0
+  resetScroll()
+  return true
+}
+
+/**
+ * v1.6.1 — "정렬" / "원래대로" (glasses voice or the phone checklist buttons).
+ * Never stored as dictation/memo/lookup; flashes a 2.5s banner in the glasses
+ * header ("✓ 숫자 오름차순 정렬" / "✓ 원래 순서로 복구") and redraws the checklist.
+ */
+async function runSortCommand(cmd: "sort" | "restore"): Promise<void> {
+  state.doc = null
+  state.history = null
+  if (cmd === "sort") {
+    const res = applyChecklistSort()
+    if (!res.ok) {
+      state.lastVoice = state.items.length === 0 ? "정렬할 체크리스트 없음" : "정렬할 번호 없음"
+      await sync(false)
+      return
+    }
+    state.visible = true
+    retryCount = 0
+    clearVoiceFlash()
+    setVoiceFlash("✓ 숫자 오름차순 정렬", "banner", SORT_FLASH_MS)
+    state.lastVoice = res.changed
+      ? `✓ 숫자 오름차순 정렬 · ${res.numbered}개 항목`
+      : `이미 번호순 · ${res.numbered}개 항목`
+    await sync()
+    return
+  }
+  if (!applyChecklistRestore()) {
+    state.lastVoice = "복구할 원래 순서 없음"
+    await sync(false)
+    return
+  }
+  state.visible = true
+  retryCount = 0
+  clearVoiceFlash()
+  setVoiceFlash("✓ 원래 순서로 복구", "banner", SORT_FLASH_MS)
+  state.lastVoice = `✓ 원래 순서로 복구 · ${state.items.length}개 항목`
+  await sync()
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,6 +1681,13 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     return
   }
 
+  // ── 0a-2) v1.6.1 — "정렬" / "원래대로": checklist order controls (any screen) ──
+  const sortCmd = parseSortCommand(spoken)
+  if (sortCmd) {
+    await runSortCommand(sortCmd)
+    return
+  }
+
   // ── 0b) v1.2.0 — 📄 긴 글 화면: "닫아/목록/체크리스트/복귀"로 닫기 ──────────
   if (state.doc && isHistoryClose(spoken)) {
     state.doc = null
@@ -1673,6 +1787,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     state.items = []
     state.title = ""
     state.sourceId = null
+    // v1.6.1 — 새로 시작은 정렬 전 순서도 비운다.
+    state.originalOrder = null
     state.page = 0
     state.lastChecked = null
     state.doc = null
@@ -1891,7 +2007,11 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
       // v1.6.0 — 메모 명령 중간 결과는 `🎙 메모: …` 로 미리 보여 준다.
       if (spoken && state.settings.voiceControl) {
         state.lastVoice = `🎙 듣는 중: ${shortLabel(spoken)}`
-        const preview = state.settings.dictateEnabled ? classifyDictation(spoken, state.settings.dictateFilter) : null
+        // v1.6.1 — 정렬 제어 명령은 받아쓰기가 아니라 안경 미리보기를 띄우지 않는다.
+        const preview =
+          state.settings.dictateEnabled && !parseSortCommand(spoken)
+            ? classifyDictation(spoken, state.settings.dictateFilter)
+            : null
         if (preview) {
           setVoiceFlash(preview.kind === "memo" ? `메모: ${preview.text}` : preview.text, "interim", VOICE_FLASH_INTERIM_MS)
           void renderGlasses(true)
@@ -2064,11 +2184,25 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     state.items = []
     state.title = ""
     state.sourceId = null
+    state.originalOrder = null
     state.page = 0
     state.lastChecked = null
     if (state.history) state.history = null
     resetScroll()
     return sync()
+  })
+
+  // v1.6.1 — checklist card header buttons ("번호순 정렬" / "원래대로").
+  s.ui.handle("sortChecklist", async () => {
+    await stateReady
+    await runSortCommand("sort")
+    return cloneState()
+  })
+
+  s.ui.handle("restoreOrder", async () => {
+    await stateReady
+    await runSortCommand("restore")
+    return cloneState()
   })
 
   s.ui.handle("pinNotification", async ({id}) => {
