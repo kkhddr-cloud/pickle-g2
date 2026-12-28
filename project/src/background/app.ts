@@ -19,18 +19,21 @@ import type {
   Channels,
   ChecklistItem,
   CowDb,
+  CowRecord,
   DictateFilter,
   DictationNote,
   DisplayDiagnostics,
   DocView,
   HistoryView,
+  LookupEntry,
+  MemoNote,
   PickleNotification,
   ScrollState,
   Settings,
   VoiceDiagnostics,
   VoiceMode,
 } from "../shared/channels"
-import {farmNamesOf, historyLines, parseCowDb, searchCows, todayISO} from "../shared/cowdb"
+import {farmNamesOf, historyLines, lookupSummaryLine, parseCowDb, searchCows, todayISO} from "../shared/cowdb"
 import {matchNotification, parseChecklist, parseNotification, type ParsedLine} from "../shared/parse"
 import {
   HEADER_MAX_UNITS,
@@ -51,10 +54,11 @@ import {
   type ScrollInfo,
 } from "../shared/scroll"
 import {
+  classifyDictation,
   dictationNumbers,
-  filterDictation,
   findItemIndexesByNumber,
   isHistoryClose,
+  isMemoCommand,
   isScrollCommand,
   matchDictationCommand,
   normalizeDictation,
@@ -71,6 +75,11 @@ const STORAGE_KEY = "pickleG2.state.v1"
 const COWDB_KEY = "pickleG2.cowDb.v1"
 const MAX_NOTIFICATIONS = 30
 const MAX_NOTES = 200
+/** v1.6.0 — "메모 …" collection cap and the 🔍 조회 내역 log cap. */
+const MAX_MEMOS = 200
+const MAX_LOOKUPS = 50
+/** v1.6.0 — same number looked up again within this window updates the newest log entry instead of adding one. */
+const LOOKUP_DEDUP_MS = 60000
 /**
  * v1.3.0 — 한 화면 줄 수 최대화.
  * The canvas (576x288) is filled top to bottom (box y=0, h=canvasH) and the
@@ -130,6 +139,8 @@ function freshState(): AppState {
     page: 0,
     visible: true,
     notes: [],
+    memos: [],
+    lookupHistory: [],
     notesPage: 0,
     notesPages: 1,
     sourceId: null,
@@ -339,11 +350,12 @@ function recordDisplayResult(result: RenderResult | null, cleared: boolean, erro
 }
 
 // Unified board layout (v1.0.4): one header line + `pageSize` body lines.
-//  - both checklist and dictation: 3 checklist lines + 3 newest dictation lines
-//  - checklist only: 6 checklist lines
-//  - dictation only: 6 newest dictation lines (auto-scroll: the newest window)
+//  - both checklist and dictation: checklist half + newest dictation lines
+//  - checklist only: all checklist lines
+//  - dictation only: newest dictation lines (auto-scroll: the newest window)
+// v1.6.0 — dictation = farm notes (📝) + separate memo lines (🗒).
 function bothShown(): boolean {
-  return state.items.length > 0 && state.notes.length > 0
+  return state.items.length > 0 && (state.notes.length > 0 || state.memos.length > 0)
 }
 
 /** Checklist items per page on the glasses (halved when dictation shares the board). */
@@ -353,11 +365,25 @@ function checklistCap(): number {
   return Math.max(1, Math.floor(vp / 2))
 }
 
-/** Dictated lines per window on the glasses (halved when the checklist shares the board). */
-function notesCap(): number {
+/** Rows on the glasses left for dictated lines (notes + memos). */
+function dictationBudget(): number {
   const vp = scrollViewport()
   if (!bothShown()) return vp
   return Math.max(1, vp - Math.floor(vp / 2))
+}
+
+/** Dictated lines per window on the glasses (shared between notes and memos when both exist). */
+function notesCap(): number {
+  const budget = dictationBudget()
+  if (state.notes.length > 0 && state.memos.length > 0) return Math.max(1, Math.ceil(budget / 2))
+  return budget
+}
+
+/** v1.6.0 — memo lines per window on the glasses (newest window only, no back-paging). */
+function memoCap(): number {
+  const budget = dictationBudget()
+  if (state.notes.length > 0 && state.memos.length > 0) return Math.max(1, budget - Math.ceil(budget / 2))
+  return budget
 }
 
 function pageCount(): number {
@@ -398,6 +424,12 @@ function notesWindow(): DictationNote[] {
   const end = Math.max(0, state.notes.length - state.notesPage * cap)
   const start = Math.max(0, end - cap)
   return state.notes.slice(start, end)
+}
+
+/** v1.6.0 — newest memo lines shown on the glasses (always the latest window). */
+function memoWindow(): MemoNote[] {
+  const cap = memoCap()
+  return state.memos.slice(Math.max(0, state.memos.length - cap))
 }
 
 /** Short glasses-header badge for the dictation filter (fits the 16em header budget). */
@@ -456,6 +488,7 @@ function buildBoardRows(): ViewRow[] {
   const rows: ViewRow[] = []
   const hasItems = state.items.length > 0
   const hasNotes = state.notes.length > 0
+  const hasMemos = state.memos.length > 0
   if (hasItems) {
     const start = state.page * checklistCap()
     const items = checklistWindow()
@@ -470,6 +503,12 @@ function buildBoardRows(): ViewRow[] {
     // v1.4.0 — 받아쓰기 메모는 체크리스트와 확실히 구분되도록 항상 `📝 ` 로 시작.
     for (const note of notesWindow()) {
       for (const text of wrapText(`📝 ${note.text}`, LINE_MAX_UNITS)) rows.push({text})
+    }
+  }
+  if (hasMemos) {
+    // v1.6.0 — "메모 …" 명령으로 저장한 줄은 체크리스트·현장 기록과 구분되는 `🗒 ` 로.
+    for (const memo of memoWindow()) {
+      for (const text of wrapText(`🗒 ${memo.text}`, LINE_MAX_UNITS)) rows.push({text})
     }
   }
   return rows
@@ -525,9 +564,11 @@ function buildBoardHeader(info: ScrollInfo): string {
   const indSuffix = indicator ? ` ${indicator}` : ""
   const mic = ` · ${dictateBadge()}`
   const nPages = notesPageCount()
+  // v1.6.0 — "메모 …" 모음 개수는 메모가 있을 때만 머리글에 붙인다.
+  const memoPart = state.memos.length > 0 ? ` · 🗒 ${state.memos.length}` : ""
   let header: string
   if (!hasItems) {
-    header = `📝 ${state.notes.length}`
+    header = `📝 ${state.notes.length}${memoPart}`
     if (nPages > 1) {
       const suffix = ` · ${state.notesPage + 1}/${nPages}`
       if (textWidth(header + suffix + indSuffix + mic) <= HEADER_MAX_UNITS) header += suffix
@@ -536,7 +577,7 @@ function buildBoardHeader(info: ScrollInfo): string {
     let done = 0
     for (const it of state.items) if (it.done) done += 1
     const title = state.title.trim()
-    const counts = `✓ ${done}/${state.items.length} · 📝 ${state.notes.length}`
+    const counts = `✓ ${done}/${state.items.length} · 📝 ${state.notes.length}${memoPart}`
     const withTitle = title ? `${title} · ${counts}` : counts
     header = title && textWidth(withTitle + indSuffix + mic) <= HEADER_MAX_UNITS ? withTitle : counts
     if (nPages > 1) {
@@ -582,8 +623,9 @@ function buildGlassView(): GlassView | null {
 
   const hasItems = state.items.length > 0
   const hasNotes = state.notes.length > 0
+  const hasMemos = state.memos.length > 0
   if (!state.visible) return null
-  if (!hasItems && !hasNotes) {
+  if (!hasItems && !hasNotes && !hasMemos) {
     // v1.4.0 — 내용이 다 비어도 안경이 꺼진 것처럼 보이지 않도록 대기 보드를 띄운다.
     // ("화면 숨겨"로 state.visible=false 일 때 만 render([]) 로 완전히 지운다.)
     const flash = voiceFlashHeader()
@@ -940,6 +982,32 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
         if (notes.length >= MAX_NOTES) break
       }
     }
+    // v1.6.0 — separate memo collection ("메모 …" command lines).
+    const memos: MemoNote[] = []
+    if (Array.isArray(parsed.memos)) {
+      for (const m of parsed.memos) {
+        if (!m || typeof m !== "object") continue
+        const rawText = typeof m.text === "string" ? m.text.trim() : ""
+        if (!rawText) continue
+        memos.push({
+          id: typeof m.id === "string" && m.id ? m.id : newId("m"),
+          text: rawText,
+          ts: typeof m.ts === "number" && m.ts > 0 ? m.ts : Date.now(),
+        })
+        if (memos.length >= MAX_MEMOS) break
+      }
+    }
+    // v1.6.0 — cow lookup log (🔍 조회 내역), newest first.
+    const lookupHistory: LookupEntry[] = []
+    if (Array.isArray(parsed.lookupHistory)) {
+      for (const l of parsed.lookupHistory) {
+        if (!l || typeof l !== "object") continue
+        const entry = sanitizeLookupEntry(l, lookupHistory.length)
+        if (!entry) continue
+        lookupHistory.push(entry)
+        if (lookupHistory.length >= MAX_LOOKUPS) break
+      }
+    }
     const settings = sanitizeSettings(parsed.settings ?? base.settings)
     // v1.4.0 — one-time migration: v1.3.0's stored default was trigger; move it
     // to the new default smart (기록·감정·수정만 (자동)) unless the user picks again.
@@ -958,6 +1026,8 @@ async function loadState(s: TypedMiniappSession<Channels>): Promise<void> {
       page: typeof parsed.page === "number" && parsed.page >= 0 ? Math.floor(parsed.page) : 0,
       visible: parsed.visible !== false,
       notes,
+      memos,
+      lookupHistory,
       notesPage: typeof parsed.notesPage === "number" && parsed.notesPage >= 0 ? Math.floor(parsed.notesPage) : 0,
       notesPages: 1,
       sourceId: typeof parsed.sourceId === "string" ? parsed.sourceId : null,
@@ -1152,6 +1222,32 @@ function notesPlainText(): string {
 }
 
 /**
+ * v1.6.0 — append one "메모 …" line to the separate memo collection (🗒 메모 모음).
+ * It never mixes into state.notes (farm records); the newest memo window snaps
+ * back on the glasses so the saved line shows at the bottom as `🗒 …`.
+ */
+function appendMemo(text: string): MemoNote | null {
+  const t = text.trim()
+  if (!t) return null
+  if (!Array.isArray(state.memos)) state.memos = []
+  const memo: MemoNote = {id: newId("m"), text: t, ts: Date.now()}
+  state.memos.push(memo)
+  if (state.memos.length > MAX_MEMOS) state.memos = state.memos.slice(state.memos.length - MAX_MEMOS)
+  state.voiceFiltered = null
+  clearVoiceFlash()
+  if (!state.doc && !state.history) snapScrollToBottom()
+  return memo
+}
+
+function memosPlainText(): string {
+  return state.memos.map((m) => m.text).join("\n")
+}
+
+function lookupsPlainText(): string {
+  return state.lookupHistory.map((l) => lookupCopyText(l)).join("\n")
+}
+
+/**
  * v1.0.6 — text sent by the glasses voice command "피클로 보내". Same lines as
  * the UI share, prefixed with the checklist title (`[여성일]`) when there is one
  * so Pickle knows which visit the notes belong to.
@@ -1182,11 +1278,20 @@ async function flashClearedBoard(): Promise<void> {
 }
 
 function deleteLastNote(): boolean {
-  const removed = state.notes.pop()
-  if (!removed) return false
-  clampNotesPage()
+  const lastNote = state.notes[state.notes.length - 1]
+  const lastMemo = state.memos[state.memos.length - 1]
+  if (!lastNote && !lastMemo) return false
+  // v1.6.0 — "방금 삭제" removes whichever dictated line (note or memo) is newest.
+  const removeMemo = !!lastMemo && (!lastNote || lastMemo.ts >= lastNote.ts)
+  let removed: {text: string}
+  if (removeMemo) {
+    removed = state.memos.pop() as MemoNote
+  } else {
+    removed = state.notes.pop() as DictationNote
+    clampNotesPage()
+  }
   if (!state.doc && !state.history) snapScrollToBottom()
-  state.lastVoice = `방금 받아쓰기 삭제: ${shortLabel(removed.text)}`
+  state.lastVoice = `${removeMemo ? "방금 메모 삭제" : "방금 받아쓰기 삭제"}: ${shortLabel(removed.text)}`
   void sync()
   return true
 }
@@ -1231,8 +1336,107 @@ function checklistHasNumber(number: string): boolean {
   return findItemIndexesByNumber([number], state.items).length > 0
 }
 
+/** v1.6.0 — validate one stored lookup log entry (🔍 조회 내역 is persisted in state). */
+function sanitizeLookupEntry(value: unknown, index: number): LookupEntry | null {
+  if (!value || typeof value !== "object") return null
+  const v = value as Partial<LookupEntry>
+  const n = typeof v.n === "string" ? v.n.trim() : ""
+  if (!n) return null
+  const matches: CowRecord[] = []
+  if (Array.isArray(v.matches)) {
+    for (const m of v.matches) {
+      if (!m || typeof m !== "object") continue
+      const c = m as Partial<CowRecord>
+      if (typeof c.n !== "string" || !c.n) continue
+      matches.push({
+        id: typeof c.id === "string" && c.id ? c.id : `${String(c.f || "")}_${c.n}`,
+        f: typeof c.f === "string" ? c.f : "",
+        n: c.n,
+        full: typeof c.full === "string" ? c.full : "",
+        ai: typeof c.ai === "string" ? c.ai : "",
+        r: typeof c.r === "number" && c.r > 0 ? Math.floor(c.r) : 0,
+        p: typeof c.p === "string" ? c.p : "",
+        k: typeof c.k === "string" ? c.k : "",
+        m: typeof c.m === "string" ? c.m : "",
+      })
+      if (matches.length >= 4) break
+    }
+  }
+  const totalNum = Number(v.total)
+  return {
+    id: typeof v.id === "string" && v.id ? v.id : newId(`l${index}_`),
+    n,
+    farm: typeof v.farm === "string" && v.farm.trim() ? v.farm.trim() : null,
+    at: typeof v.at === "number" && v.at > 0 ? v.at : Date.now(),
+    total: Number.isFinite(totalNum) && totalNum >= 0 ? Math.floor(totalNum) : matches.length,
+    summary: typeof v.summary === "string" ? v.summary : "",
+    matches,
+    via: v.via === "phone" ? "phone" : "voice",
+  }
+}
+
+/**
+ * v1.6.0 — add one cow lookup to state.lookupHistory (newest first, max 50).
+ * The same number + farm looked up again within LOOKUP_DEDUP_MS updates the
+ * newest entry instead of piling up duplicates (e.g. a repeated voice lookup).
+ */
+function recordLookup(view: HistoryView, via: "voice" | "phone"): LookupEntry | null {
+  if (view.noDb) return null
+  if (!Array.isArray(state.lookupHistory)) state.lookupHistory = []
+  const today = todayISO()
+  const farm = view.matches.length === 1 ? view.matches[0]?.f || view.farm || null : view.farm || null
+  const entry: LookupEntry = {
+    id: newId("l"),
+    n: view.n,
+    farm,
+    at: view.at || Date.now(),
+    total: view.total,
+    summary: lookupSummaryLine(view.matches, view.total, today),
+    matches: view.matches.slice(0, 4),
+    via,
+  }
+  const top = state.lookupHistory[0]
+  if (
+    top &&
+    top.n === entry.n &&
+    (top.farm || null) === (entry.farm || null) &&
+    entry.at >= top.at &&
+    entry.at - top.at < LOOKUP_DEDUP_MS
+  ) {
+    const updated: LookupEntry = {...entry, id: top.id}
+    state.lookupHistory[0] = updated
+    return updated
+  }
+  state.lookupHistory.unshift(entry)
+  if (state.lookupHistory.length > MAX_LOOKUPS) state.lookupHistory = state.lookupHistory.slice(0, MAX_LOOKUPS)
+  return entry
+}
+
+/** v1.6.0 — rebuild the glasses history view from a stored lookup log entry. */
+function historyViewFromLookup(entry: LookupEntry): HistoryView {
+  const today = todayISO()
+  return {
+    n: entry.n,
+    farm: entry.farm,
+    matches: entry.matches,
+    total: entry.total,
+    at: Date.now(),
+    lines: historyLines({n: entry.n, farm: entry.farm, matches: entry.matches, total: entry.total}, today),
+  }
+}
+
+/** v1.6.0 — copy text for one lookup log entry (number + farm + summary). */
+function lookupCopyText(entry: LookupEntry): string {
+  const head = `🐂 ${entry.n}${entry.farm ? ` · ${entry.farm}` : ""}`
+  return entry.summary ? `${head}\n${entry.summary}` : head
+}
+
 /** Look up a cow number and pin its history on the glasses (or a no-DB / no-match message). */
-async function showCowHistory(number: string, farm?: string | null, opts?: {preferFarm?: boolean}): Promise<void> {
+async function showCowHistory(
+  number: string,
+  farm?: string | null,
+  opts?: {preferFarm?: boolean; via?: "voice" | "phone"; record?: boolean},
+): Promise<void> {
   const n = (number || "").trim()
   const today = todayISO()
   const farmName = (farm || "").trim() || null
@@ -1279,6 +1483,8 @@ async function showCowHistory(number: string, farm?: string | null, opts?: {pref
   retryCount = 0
   clearVoiceFlash()
   resetScroll()
+  // v1.6.0 — every lookup (voice or phone) lands in the 🔍 조회 내역 log.
+  if (opts?.record !== false) recordLookup(view, opts?.via || "voice")
   await sync()
 }
 
@@ -1462,6 +1668,7 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   // 2-second "✓ 화면 비움 · 새로 시작" banner confirms the wipe on the glasses.
   if (cmd === "clearBoard") {
     state.notes = []
+    state.memos = []
     state.notesPage = 0
     state.items = []
     state.title = ""
@@ -1529,7 +1736,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   // ── 1.5) v1.5.0 — "농장 [이름]" · "농장 해제" · "전체 농장": 활성 농장 전환 ──
   // 제어 명령처럼 받아쓰기 필터와 무관하게 항상 동작하고, 메모에는 구분선
   // `=== [농장] ===` 을 한 줄 남긴다 (받아쓰기 ON일 때만).
-  const farmCmd = parseFarmCommand(spoken)
+  // v1.6.0 — "메모 농장 …" 처럼 메모 명령으로 시작한 말은 메모 모음으로 가도록 농장 명령에서 뺀다.
+  const farmCmd = isMemoCommand(spoken) ? null : parseFarmCommand(spoken)
   if (farmCmd) {
     if (farmCmd.type === "set") {
       state.activeFarm = farmCmd.farm
@@ -1589,8 +1797,8 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
 
   // ── 3) Field dictation (filtered) (+ auto-check a checklist number) ────
   if (!state.settings.dictateEnabled) return
-  const text = filterDictation(spoken, state.settings.dictateFilter)
-  if (!text) {
+  const dict = classifyDictation(spoken, state.settings.dictateFilter)
+  if (!dict) {
     // v1.5.1 — 잡담은 안경 화면에 표시하지 않는다. 폰(받아쓰기 카드)에만 알린다.
     // (v1.4.0은 안경 머리글에 `🎙 필터됨: …` 을 3초 띄웠지만 이제 띄우지 않는다.)
     const label = shortLabel(spoken)
@@ -1607,11 +1815,22 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
     }
     return
   }
-  const note = appendNote(text)
+
+  // v1.6.0 — "메모 …" 명령은 별도 메모 모음(state.memos)에만 저장하고,
+  // 체크리스트 자동 체크나 현장 기록(state.notes)에는 손대지 않는다.
+  if (dict.kind === "memo") {
+    const memo = appendMemo(dict.text)
+    if (!memo) return
+    state.lastVoice = `🗒 메모: ${shortLabel(memo.text)}`.slice(0, 120)
+    await sync()
+    return
+  }
+
+  const note = appendNote(dict.text)
   if (!note) return
 
   const autoLabels: string[] = []
-  for (const idx of findItemIndexesByNumber(dictationNumbers(text), state.items)) {
+  for (const idx of findItemIndexesByNumber(dictationNumbers(dict.text), state.items)) {
     const it = state.items[idx] as ChecklistItem | undefined
     if (it && !it.done) {
       it.done = true
@@ -1669,13 +1888,12 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
       // v1.3.0 — interim: shown softly on the phone, never acted on.
       // v1.4.0 — 안경 머리글에도 `🎙 {듣는 중인 문구}`를 바로 4초 보여 준다.
       // v1.5.1 — 안경에는 받아쓰기로 저장될 말(필터 통과)만 보여 준다. 잡담은 띄우지 않는다.
+      // v1.6.0 — 메모 명령 중간 결과는 `🎙 메모: …` 로 미리 보여 준다.
       if (spoken && state.settings.voiceControl) {
         state.lastVoice = `🎙 듣는 중: ${shortLabel(spoken)}`
-        const preview = state.settings.dictateEnabled
-          ? filterDictation(spoken, state.settings.dictateFilter)
-          : null
+        const preview = state.settings.dictateEnabled ? classifyDictation(spoken, state.settings.dictateFilter) : null
         if (preview) {
-          setVoiceFlash(preview, "interim", VOICE_FLASH_INTERIM_MS)
+          setVoiceFlash(preview.kind === "memo" ? `메모: ${preview.text}` : preview.text, "interim", VOICE_FLASH_INTERIM_MS)
           void renderGlasses(true)
         } else if (voiceFlash && voiceFlash.kind === "interim") {
           // 직전에 떠 있던 받아쓰기 미리보기만 지우고 원래 머리글로 돌아간다 (배너는 유지).
@@ -1934,6 +2152,94 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
     }
   })
 
+  // ── v1.6.0 메모 모음 ("메모 …" 명령 전용 — 현장 기록과 분리) ────────
+  s.ui.handle("updateMemo", async ({id, text}) => {
+    await stateReady
+    const memo = state.memos.find((m) => m.id === id)
+    const t = (text || "").replace(/\s+/g, " ").trim()
+    if (memo && t) memo.text = t
+    return sync()
+  })
+
+  s.ui.handle("removeMemo", async ({id}) => {
+    await stateReady
+    state.memos = state.memos.filter((m) => m.id !== id)
+    return sync()
+  })
+
+  s.ui.handle("clearMemos", async () => {
+    await stateReady
+    state.memos = []
+    resetScroll()
+    return sync()
+  })
+
+  s.ui.handle("copyMemos", async () => {
+    await stateReady
+    const text = memosPlainText()
+    if (!text) return {ok: false, error: "메모가 없습니다"}
+    try {
+      await s.system.copyToClipboard(text)
+      return {ok: true}
+    } catch (err) {
+      console.warn("[pickle-g2] system.copyToClipboard failed", err)
+      return {ok: false, error: err instanceof Error ? err.message : String(err)}
+    }
+  })
+
+  // ── v1.6.0 🔍 조회 내역 (개체 조회 로그) ──────────────────────
+  s.ui.handle("viewLookup", async ({id}) => {
+    await stateReady
+    const entry = state.lookupHistory.find((l) => l.id === id)
+    if (!entry) return cloneState()
+    state.history = historyViewFromLookup(entry)
+    state.doc = null
+    state.visible = true
+    retryCount = 0
+    clearVoiceFlash()
+    resetScroll()
+    state.lastVoice = `이력: ${entry.n}${entry.farm ? ` · ${entry.farm}` : ""}`
+    return sync()
+  })
+
+  s.ui.handle("removeLookup", async ({id}) => {
+    await stateReady
+    state.lookupHistory = state.lookupHistory.filter((l) => l.id !== id)
+    return sync(false)
+  })
+
+  s.ui.handle("clearLookups", async () => {
+    await stateReady
+    state.lookupHistory = []
+    return sync(false)
+  })
+
+  s.ui.handle("copyLookup", async ({id}) => {
+    await stateReady
+    const entry = state.lookupHistory.find((l) => l.id === id)
+    if (!entry) return {ok: false, error: "조회 내역이 없습니다"}
+    try {
+      await s.system.copyToClipboard(lookupCopyText(entry))
+      return {ok: true}
+    } catch (err) {
+      console.warn("[pickle-g2] system.copyToClipboard failed", err)
+      return {ok: false, error: err instanceof Error ? err.message : String(err)}
+    }
+  })
+
+  s.ui.handle("copyLookups", async () => {
+    await stateReady
+    const text = lookupsPlainText()
+    if (!text) return {ok: false, error: "조회 내역이 없습니다"}
+    try {
+      await s.system.copyToClipboard(text)
+      return {ok: true}
+    } catch (err) {
+      console.warn("[pickle-g2] system.copyToClipboard failed", err)
+      return {ok: false, error: err instanceof Error ? err.message : String(err)}
+    }
+  })
+
   s.ui.handle("shareNotes", async ({title}) => {
     await stateReady
     const text = notesPlainText()
@@ -2002,7 +2308,7 @@ function registerUi(s: TypedMiniappSession<Channels>): void {
       pushState()
       return cloneState()
     }
-    await showCowHistory(num, farm, {preferFarm: !explicitFarm && !!state.activeFarm})
+    await showCowHistory(num, farm, {preferFarm: !explicitFarm && !!state.activeFarm, via: "phone"})
     return cloneState()
   })
 

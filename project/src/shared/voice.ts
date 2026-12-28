@@ -17,6 +17,7 @@
  *   "받아쓰기 꺼" / "마이크 꺼" → stop recording dictation (checklist commands keep working)
  *   "피클로 보내" / "메모 보내" → copy all notes + open the phone share sheet (v1.0.6)
  *   "새로 시작" / "화면 비워" → clear checklist + notes and show a 2s "✓ 화면 비움 · 새로 시작" (v1.0.6)
+ *   "메모 우유 사기" / "우유 사기 메모해" → memo collection (🗒 메모 모음), separate from farm records (v1.6.0)
  */
 
 import type {DictateFilter} from "./channels"
@@ -376,7 +377,8 @@ export function normalizeDictation(raw: string): string {
 // ---------------------------------------------------------------------------
 
 /** Wake words that start an intentional dictation line in "trigger" mode. */
-export const WAKE_WORDS = ["기록", "메모", "피클"]
+// v1.6.0 — "매모" is a safe STT variant of "메모".
+export const WAKE_WORDS = ["기록", "메모", "피클", "매모"]
 
 /**
  * v1.4.2 / v1.5.0 — "smart" 모드에서 받아쓰기로 통과하는 목적 명령어.
@@ -714,11 +716,52 @@ export const RECORD_COMMANDS: string[] = [
   "피클할게",
 ]
 
-const RECORD_COMMAND_SET = new Set<string>(RECORD_COMMANDS)
+/**
+ * v1.6.0 — "메모 …" 명령 계열(메모·메모해·메모해줘 …, STT 오인식 "매모" 포함).
+ * 이 명령어로 받아쓴 말은 현장 기록(notes)과 섞지 않고 별도 메모 모음(memos)에
+ * 모은다. 문장 앞("메모 우유 사기")·뒤("우유 사기 메모해") 어디에 있어도 메모다.
+ */
+export const MEMO_COMMAND_WORDS: string[] = [
+  "메모",
+  "메모해",
+  "메모해줘",
+  "메모해줘요",
+  "메모해요",
+  "메모해라",
+  "메모해놔",
+  "메모해둬",
+  "메모해놓아",
+  "메모하자",
+  "메모할게",
+  "메모해주세요",
+  "메모해주라",
+  "메모해봐",
+  "메모좀",
+  "매모",
+  "매모해",
+  "매모해줘",
+  "매모해줘요",
+  "매모해요",
+  "매모해라",
+  "매모해놔",
+  "매모해둬",
+  "매모해놓아",
+  "매모하자",
+  "매모할게",
+  "매모해주세요",
+  "매모해주라",
+  "매모해봐",
+  "매모좀",
+]
+
+const MEMO_COMMAND_SET = new Set<string>(MEMO_COMMAND_WORDS)
+const RECORD_COMMAND_SET = new Set<string>([...RECORD_COMMANDS, ...MEMO_COMMAND_WORDS])
 
 export interface RecordStrip {
   text: string
   found: boolean
+  /** v1.6.0 — the matched record command was the 메모 command family → memo collection. */
+  memo: boolean
 }
 
 /**
@@ -729,10 +772,11 @@ export interface RecordStrip {
  */
 export function stripRecordCommands(normalized: string): RecordStrip {
   const source = (normalized || "").trim()
-  if (!source) return {text: "", found: false}
+  if (!source) return {text: "", found: false, memo: false}
   const tokens = source.split(/\s+/).filter(Boolean)
   const out: string[] = []
   let found = false
+  let memo = false
   let i = 0
   while (i < tokens.length) {
     let matched = 0
@@ -741,6 +785,7 @@ export function stripRecordCommands(normalized: string): RecordStrip {
       const joined = tokens.slice(i, i + k).join("")
       if (RECORD_COMMAND_SET.has(joined)) {
         matched = k
+        if (MEMO_COMMAND_SET.has(joined)) memo = true
         break
       }
       // "기록3745" — a record command glued to the following digits.
@@ -749,6 +794,7 @@ export function stripRecordCommands(normalized: string): RecordStrip {
           if (joined.indexOf(w) === 0 && /^\d/.test(joined.slice(w.length))) {
             glued = joined.slice(w.length)
             matched = -1
+            if (w === "메모" || w === "매모") memo = true
             break
           }
         }
@@ -768,7 +814,7 @@ export function stripRecordCommands(normalized: string): RecordStrip {
     out.push(tokens[i] as string)
     i += 1
   }
-  return {text: out.join(" ").trim(), found}
+  return {text: out.join(" ").trim(), found, memo}
 }
 
 /**
@@ -786,7 +832,20 @@ export function stripRecordCommands(normalized: string): RecordStrip {
  * 미리보기(interim)는 이 함수를 통과해 반환된 문구만 띄우고, null(잡담)이면
  * 안경 화면을 아예 바꾸지 않는다.
  */
-export function filterDictation(spoken: string, filter: DictateFilter): string | null {
+/** v1.6.0 — which collection a dictated line belongs to (memo vs farm record). */
+export type DictationKind = "memo" | "record"
+
+export interface DictationResult {
+  kind: DictationKind
+  text: string
+}
+
+/**
+ * v1.6.0 — classify one final utterance like filterDictation, and say whether
+ * it belongs to the separate 🗒 메모 모음 ("메모 …" command family) or the 📝 현장
+ * 기록 모음 (기록·감정·수정·처치·비육·분만·📅 일정). Returns null when filtered.
+ */
+export function classifyDictation(spoken: string, filter: DictateFilter): DictationResult | null {
   const text = normalizeDictation(spoken)
   if (!text) return null
   // v1.4.0 — 내비게이션/운전 안내(시속·km·과속·단속·우회전…)는 숫자가 있어도 잡담.
@@ -796,19 +855,44 @@ export function filterDictation(spoken: string, filter: DictateFilter): string |
   if (stripped.found) {
     const body = stripped.text
     if (!body) return null
+    // v1.6.0 — 메모 명령(메모·메모해… 어디에 있든)은 별도 메모 모음으로.
+    if (stripped.memo) return {kind: "memo", text: body}
     // v1.5.0 — "기록 일정 내일 3시 약속" → "📅 [일정] 내일 3시 약속"
-    return isScheduleCommand(body) ? formatScheduleNote(body) : body
+    if (isScheduleCommand(body)) {
+      const formatted = formatScheduleNote(body)
+      return formatted ? {kind: "record", text: formatted} : null
+    }
+    return {kind: "record", text: body}
   }
   if (filter === "all") {
     // v1.5.0 — 전부 받아쓰기에서도 일정 명령은 일정 메모 형식으로 저장.
-    if (isScheduleCommand(text)) return formatScheduleNote(text)
-    return text
+    if (isScheduleCommand(text)) {
+      const formatted = formatScheduleNote(text)
+      return formatted ? {kind: "record", text: formatted} : null
+    }
+    return {kind: "record", text}
   }
   if (filter === "trigger") return null
   // smart (v1.4.2 · v1.5.0): 목적 명령어(감정·수정·처치·피지·주사·사이더·지엔·비육·분만·일정)만 통과.
   if (!hasSmartCommand(text)) return null
-  if (isScheduleCommand(text)) return formatScheduleNote(text)
-  return text
+  if (isScheduleCommand(text)) {
+    const formatted = formatScheduleNote(text)
+    return formatted ? {kind: "record", text: formatted} : null
+  }
+  return {kind: "record", text}
+}
+
+/** v1.6.0 — is this utterance a "메모 …" command (whatever the filter)? */
+export function isMemoCommand(raw: string): boolean {
+  const text = normalizeDictation(raw)
+  if (!text) return false
+  const stripped = stripRecordCommands(text)
+  return stripped.found && stripped.memo && stripped.text.length > 0
+}
+
+export function filterDictation(spoken: string, filter: DictateFilter): string | null {
+  const r = classifyDictation(spoken, filter)
+  return r ? r.text : null
 }
 
 // ---------------------------------------------------------------------------

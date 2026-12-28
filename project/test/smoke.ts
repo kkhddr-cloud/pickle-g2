@@ -51,14 +51,16 @@
 
 import assert from "node:assert/strict"
 import {fakeSession} from "@mentra/miniapp/testing"
-import type {AppState, Channels, DisplayDiagnostics} from "../src/shared/channels"
+import type {AppState, Channels, DisplayDiagnostics, LookupEntry} from "../src/shared/channels"
 import {expireVoiceFlashForTest, scrollTickForTest, startMiniapp, stopTimersForTest} from "../src/background/app"
 import {parseCowDb, searchCows, todayISO} from "../src/shared/cowdb"
 import {
+  classifyDictation,
   dictationNumbers,
   filterDictation,
   formatScheduleNote,
   isHistoryClose,
+  isMemoCommand,
   isNavigationChatter,
   isScheduleCommand,
   isScrollCommand,
@@ -820,7 +822,7 @@ async function main() {
   assert.equal(st.notes.length, 0, "trigger: speech without a wake word is ignored")
   assert.equal(st.items[3]?.done, false, "trigger: ignored speech does not auto-check")
 
-  // trigger: 기록 / 메모 / 피클 start a line; wake word + punctuation are stripped.
+  // trigger: 기록 / 피클 start a farm record line; 메모 starts a separate memo (v1.6.0).
   await hear(fake, "기록 3745 1624")
   st = await stateOf(fake)
   assert.equal(st.notes.length, 1)
@@ -829,69 +831,73 @@ async function main() {
 
   await hear(fake, "메모, 9104 임신")
   st = await stateOf(fake)
-  assert.equal(st.notes.length, 2)
-  assert.equal(st.notes[1]?.text, "9104 임신", "메모, wake word + comma stripped")
+  assert.equal(st.notes.length, 1, "v1.6.0: 메모 … is NOT mixed into farm records (notes)")
+  assert.equal(st.memos.length, 1, "v1.6.0: 메모, wake word + comma stripped → memo collection")
+  assert.equal(st.memos[0]?.text, "9104 임신", "메모, wake word + comma stripped")
 
   await hear(fake, "기록: 4496 1646 sf")
   st = await stateOf(fake)
-  assert.equal(st.notes[2]?.text, "4496 1646 sf", "기록: wake word + colon stripped")
+  assert.equal(st.notes[1]?.text, "4496 1646 sf", "기록: wake word + colon stripped")
 
   await hear(fake, "피클 1234 공태")
   st = await stateOf(fake)
-  assert.equal(st.notes[3]?.text, "1234 공태", "피클 wake word stripped")
+  assert.equal(st.notes[2]?.text, "1234 공태", "피클 wake word stripped")
 
   // Wake word alone stores nothing.
   await hear(fake, "기록")
   st = await stateOf(fake)
-  assert.equal(st.notes.length, 4, "bare wake word stores nothing")
+  assert.equal(st.notes.length, 3, "bare wake word stores nothing")
+  assert.equal(st.memos.length, 1, "bare wake word adds no memo either")
 
   // trigger: checklist 완료/취소 works WITHOUT a wake word; only 완료 leaves a note.
   await hear(fake, "0455 완료")
   st = await stateOf(fake)
   assert.equal(st.items[2]?.done, true, "trigger: 완료 checks without a wake word")
-  assert.equal(st.notes.length, 5, "완료 leaves one note")
-  assert.equal(st.notes[4]?.text, "0455 완료")
+  assert.equal(st.notes.length, 4, "완료 leaves one note")
+  assert.equal(st.notes[3]?.text, "0455 완료")
   await hear(fake, "0455 취소")
   st = await stateOf(fake)
   assert.equal(st.items[2]?.done, false, "trigger: 취소 unchecks without a wake word")
-  assert.equal(st.notes.length, 5, "취소 never stored")
+  assert.equal(st.notes.length, 4, "취소 never stored")
   await hear(fake, "3746 체크")
   st = await stateOf(fake)
   assert.equal(st.items[4]?.done, true, "trigger: 체크 checks without a wake word")
-  assert.equal(st.notes.length, 6)
+  assert.equal(st.notes.length, 5)
 
   // Control commands still work in trigger mode and are never stored.
   await hear(fake, "방금 삭제")
   st = await stateOf(fake)
-  assert.equal(st.notes.length, 5, "방금 삭제 works in trigger mode")
+  assert.equal(st.notes.length, 4, "방금 삭제 works in trigger mode")
   await hear(fake, "화면 숨겨")
   st = await stateOf(fake)
   assert.equal(st.visible, false, "화면 숨겨 works in trigger mode")
   await hear(fake, "화면 켜")
   st = await stateOf(fake)
   assert.equal(st.visible, true, "화면 켜 works in trigger mode")
-  assert.equal(st.notes.length, 5, "control commands not stored")
+  assert.equal(st.notes.length, 4, "control commands not stored")
 
   // 받아쓰기 꺼 / 켜 — any filter, never stored, header badge changes.
   await hear(fake, "받아쓰기 꺼")
   st = await stateOf(fake)
   assert.equal(st.settings.dictateEnabled, false, "받아쓰기 꺼 → dictation off")
-  assert.equal(st.notes.length, 5, "받아쓰기 꺼 not stored")
+  assert.equal(st.notes.length, 4, "받아쓰기 꺼 not stored")
   assert.match(board(fake).lines[0], /🎙꺼짐$/, "header badge shows 꺼짐")
 
   await hear(fake, "기록 3745 1624")
+  await hear(fake, "메모 잠깐 메모")
   await hear(fake, "9104 임신")
   st = await stateOf(fake)
-  assert.equal(st.notes.length, 5, "dictation off → no notes")
+  assert.equal(st.notes.length, 4, "dictation off → no notes")
+  assert.equal(st.memos.length, 1, "dictation off → no memos either")
   await hear(fake, "0111 완료")
   st = await stateOf(fake)
   assert.equal(st.items[5]?.done, true, "checklist command still works when dictation is off")
-  assert.equal(st.notes.length, 5, "no completion note while dictation is off")
+  assert.equal(st.notes.length, 4, "no completion note while dictation is off")
 
   await hear(fake, "받아쓰기 켜")
   st = await stateOf(fake)
   assert.equal(st.settings.dictateEnabled, true, "받아쓰기 켜 → dictation on")
-  assert.equal(st.notes.length, 5, "받아쓰기 켜 not stored")
+  assert.equal(st.notes.length, 4, "받아쓰기 켜 not stored")
   assert.match(board(fake).lines[0], /🎙대기$/, "header badge back to 대기 (trigger)")
 
   await hear(fake, "마이크 꺼")
@@ -1108,8 +1114,12 @@ async function main() {
   assert.equal(filterDictation("기록해줘", "trigger"), null, "record command with no body → ignored (trigger)")
   assert.equal(filterDictation("기록", "smart"), null, "bare record command → ignored")
   assert.equal(filterDictation("오늘 점심은 국밥이다", "all"), "오늘 점심은 국밥이다", "all keeps ordinary speech")
-  assert.deepEqual(stripRecordCommands("3745 임신 기록해줘"), {text: "3745 임신", found: true})
-  assert.deepEqual(stripRecordCommands("안녕"), {text: "안녕", found: false})
+  assert.deepEqual(stripRecordCommands("3745 임신 기록해줘"), {text: "3745 임신", found: true, memo: false})
+  assert.deepEqual(stripRecordCommands("안녕"), {text: "안녕", found: false, memo: false})
+  // v1.6.0 — 메모 명령 (앞·뒤) → memo:true, body stripped.
+  assert.deepEqual(stripRecordCommands("메모 우유 사기"), {text: "우유 사기", found: true, memo: true})
+  assert.deepEqual(stripRecordCommands("우유 사기 메모해"), {text: "우유 사기", found: true, memo: true})
+  assert.deepEqual(stripRecordCommands("매모 약국 들르기"), {text: "약국 들르기", found: true, memo: true})
 
   // v1.4.0 — 내비게이션/운전 안내 블랙리스트 + 단위 붙은 숫자 제외.
   const navLines = [
@@ -1160,7 +1170,7 @@ async function main() {
     settings: {...st.settings, dictateEnabled: true, dictateFilter: "trigger"},
   })) as AppState
   await hear(fake, "기록 3745 1624")
-  await hear(fake, "메모, 4496 1646 sf")
+  await hear(fake, "기록, 4496 1646 sf")
   st = await stateOf(fake)
   assert.equal(st.notes.length, 2, "setup: 2 dictated notes (trigger filter)")
 
@@ -2362,12 +2372,272 @@ async function main() {
 
   stopTimersForTest()
 
+  // 20) v1.6.0 — "메모 …" 전용 메모 모음(state.memos) · 📝 현장 기록 모음(state.notes) 분리 · 🔍 조회 내역(state.lookupHistory).
+  // Unit checks for classifyDictation / isMemoCommand.
+  assert.deepEqual(classifyDictation("메모 우유 사기", "smart"), {kind: "memo", text: "우유 사기"}, "v1.6.0: 메모 … → memo kind, prefix stripped")
+  assert.deepEqual(classifyDictation("메모, 9104 임신", "trigger"), {kind: "memo", text: "9104 임신"}, "v1.6.0: 메모, + comma stripped (trigger)")
+  assert.deepEqual(classifyDictation("9104 임신 메모해", "smart"), {kind: "memo", text: "9104 임신"}, "v1.6.0: trailing 메모해 → memo")
+  assert.deepEqual(classifyDictation("매모 약국 들르기", "smart"), {kind: "memo", text: "약국 들르기"}, "v1.6.0: STT variant 매모 → memo")
+  assert.deepEqual(classifyDictation("메모 3745 감정 임신", "smart"), {kind: "memo", text: "3745 감정 임신"}, "v1.6.0: 메모 command wins even if the body has a farm keyword")
+  assert.equal(classifyDictation("메모", "smart"), null, "v1.6.0: bare 메모 with no body is ignored")
+  assert.equal(classifyDictation("메모해줘", "smart"), null, "v1.6.0: 메모해줘 with no body is ignored")
+  assert.equal(classifyDictation("오늘 날씨 좋네", "smart"), null, "v1.6.0: chatter still filtered")
+  assert.deepEqual(classifyDictation("기록 3745 임신", "smart"), {kind: "record", text: "3745 임신"}, "v1.6.0: 기록 → farm record")
+  assert.deepEqual(classifyDictation("피클 4496 1646", "smart"), {kind: "record", text: "4496 1646"}, "v1.6.0: 피클 → farm record")
+  assert.deepEqual(classifyDictation("3745 감정 임신", "smart"), {kind: "record", text: "3745 감정 임신"}, "v1.6.0: 감정 → farm record")
+  assert.deepEqual(classifyDictation("일정 내일 3시 치과", "smart"), {kind: "record", text: "📅 [일정] 내일 3시 치과"}, "v1.6.0: 일정 → farm record with 📅")
+  assert.deepEqual(classifyDictation("3745 처치 피지", "smart"), {kind: "record", text: "3745 처치 피지"}, "v1.6.0: 처치 → farm record")
+  assert.equal(isMemoCommand("메모 우유 사기"), true)
+  assert.equal(isMemoCommand("우유 사기 메모해"), true)
+  assert.equal(isMemoCommand("기록 우유 사기"), false, "기록 is not a memo command")
+  assert.equal(isMemoCommand("메모"), false, "bare 메모 has no body")
+
+  const f8 = fakeSession<Channels>()
+  f8.connect(true, "Even Realities G2")
+  await startMiniapp(f8.session)
+  await f8.settled(20)
+  setCapabilities(f8, G2_CAPS)
+  await f8.settled(20)
+  await f8.request("clearAll", {})
+  await f8.request("clearNotes", {})
+  await f8.request("clearMemos", {})
+  await f8.request("clearLookups", {})
+  let s8 = (await f8.request("setText", {text: "3745 수정\n0612 수정", title: "여성일"})) as AppState
+  s8 = (await f8.request("setSettings", {
+    settings: {...s8.settings, autoScroll: false, dictateFilter: "smart", dictateEnabled: true, voiceControl: true, screenRows: "auto"},
+  })) as AppState
+  assert.equal(s8.memos.length, 0, "v1.6.0: memo collection starts empty")
+  assert.equal(s8.lookupHistory.length, 0, "v1.6.0: lookup log starts empty")
+  let h8 = board(f8).lines[0] as string
+  assert.equal(h8, "여성일 · ✓ 0/2 · 📝 0 · 🎙자동", "v1.6.0: header before any memo")
+
+  // 20a) 메모 interim → 안경 머리글에 🎙 메모: … 로 미리 보기 (아직 저장 안 함)
+  let renders8 = renderCalls(f8).length
+  await hear(f8, "메모 약국 들르기", false)
+  assert.equal(renderCalls(f8).length, renders8 + 1, "v1.6.0: memo interim renders the glasses preview")
+  assert.equal(board(f8).lines[0], "🎙 메모: 약국 들르기", "v1.6.0: memo interim previews as 🎙 메모: …")
+  assert.equal(board(f8).lines.length, 3, "preview replaces only the header; checklist rows stay")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 0, "v1.6.0: interim memo is not stored yet")
+
+  // 20b) 메모 final → state.memos 에만 저장, notes 미섞임, 안경 맨 아래 🗒 줄 + 머리글 🗒 1
+  await hear(f8, "메모 약국 들르기")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 1, "v1.6.0: final memo is stored in state.memos")
+  assert.equal(s8.memos[0]?.text, "약국 들르기", "v1.6.0: 메모 prefix stripped")
+  assert.equal(s8.notes.length, 0, "v1.6.0: memo is NOT mixed into farm records (notes)")
+  assert.equal(s8.items[0]?.done, false, "v1.6.0: memo does not auto-check the checklist")
+  let lines8 = board(f8).lines
+  assert.equal(lines8[0], "여성일 · ✓ 0/2 · 📝 0 · 🗒 1 · 🎙자동", "v1.6.0: header shows the 🗒 memo count")
+  assert.equal(lines8[lines8.length - 1], "🗒 약국 들르기", "v1.6.0: saved memo row is 🗒 …")
+  assert.match(s8.lastVoice || "", /메모/, "v1.6.0: phone feedback names the memo")
+
+  // 20c) 메모 가족(앞·뒤·매모) 모두 메모 모음으로, 번호가 있어도 체크리스트 자동 체크 없음
+  await hear(f8, "메모, 3745 임신 소독약")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 2, "v1.6.0: 메모, + comma form stores a memo")
+  assert.equal(s8.memos[1]?.text, "3745 임신 소독약")
+  assert.equal(s8.items[0]?.done, false, "v1.6.0: memo with a checklist number never auto-checks")
+  assert.equal(s8.notes.length, 0, "v1.6.0: memo stays out of notes")
+  await hear(f8, "우유 사기 메모해")
+  await hear(f8, "매모 내일 9시 농협")
+  s8 = await stateOf(f8)
+  assert.deepEqual(
+    s8.memos.map((m) => m.text),
+    ["약국 들르기", "3745 임신 소독약", "우유 사기", "내일 9시 농협"],
+    "v1.6.0: 메모 family (leading/trailing/매모) all collect in memos",
+  )
+  assert.equal(s8.notes.length, 0)
+
+  // 20d) 현장 기록(기록·감정·일정)은 notes 에 그대로 📝, 메모 모음에는 안 들어감
+  await hear(f8, "기록 3745 임신")
+  await hear(f8, "8746 감정 공태")
+  await hear(f8, "일정 내일 오후 3시 치과")
+  s8 = await stateOf(f8)
+  assert.deepEqual(
+    s8.notes.map((n) => n.text),
+    ["3745 임신", "8746 감정 공태", "📅 [일정] 내일 오후 3시 치과"],
+    "v1.6.0: farm records & 일정 stay in notes (📝 현장 기록 모음)",
+  )
+  assert.equal(s8.memos.length, 4, "v1.6.0: farm records never enter the memo collection")
+  assert.equal(s8.items[0]?.done, true, "v1.6.0: 기록 line still auto-checks the checklist")
+  lines8 = board(f8).lines
+  assert.equal(lines8[lines8.length - 1], "🗒 내일 9시 농협", "v1.6.0: newest memo stays visible under the 📝 rows")
+  assert.ok(lines8.some((l) => l.indexOf("📝 ") === 0), "v1.6.0: farm records are 📝 rows")
+
+  // 20e) 잡담은 여전히 안경에 표시하지 않고(렌더 없음) 메모·기록 어디에도 안 쌓임
+  await expireVoiceFlashForTest()
+  await f8.settled(20)
+  h8 = board(f8).lines[0] as string
+  renders8 = renderCalls(f8).length
+  await hear(f8, "안녕 오늘 날씨 좋지", false)
+  assert.equal(renderCalls(f8).length, renders8, "v1.6.0: chatter interim still does not re-render the glasses")
+  await hear(f8, "안녕 오늘 날씨 좋지")
+  assert.equal(renderCalls(f8).length, renders8, "v1.6.0: chatter final still does not re-render the glasses")
+  assert.equal(board(f8).lines[0], h8, "v1.6.0: chatter never reaches the glasses header")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 4, "v1.6.0: chatter is not stored as a memo")
+  assert.equal(s8.notes.length, 3, "v1.6.0: chatter is not stored as a farm record")
+
+  // 20f) "메모 보내" 는 여전히 공유 제어 명령 — 메모로 저장되지 않고, 공유는 현장 기록(notes)만
+  const copy8 = f8.calls.filter((c) => c.api === "system.copyToClipboard").length
+  await hear(f8, "메모 보내")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 4, "v1.6.0: '메모 보내' is shareNotes, not a memo")
+  assert.equal(s8.notes.length, 3)
+  assert.equal(f8.calls.filter((c) => c.api === "system.copyToClipboard").length, copy8 + 1, "v1.6.0: '메모 보내' copies farm records as before")
+  assert.equal(
+    f8.calls.filter((c) => c.api === "system.copyToClipboard").pop()?.args[0],
+    "[여성일]\n3745 임신\n8746 감정 공태\n📅 [일정] 내일 오후 3시 치과",
+    "v1.6.0: 피클로 보내 shares farm records only (memos stay in their own collection)",
+  )
+
+  // 20g) "방금 삭제" 는 현장 기록·메모 중 가장 최근 줄을 지운다
+  await hear(f8, "메모 잠깐 확인")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 5)
+  await hear(f8, "방금 삭제")
+  s8 = await stateOf(f8)
+  assert.equal(s8.memos.length, 4, "v1.6.0: 방금 삭제 removes the newest memo")
+  assert.equal(s8.notes.length, 3, "v1.6.0: 방금 삭제 leaves notes untouched when the memo is newest")
+
+  // 20h) 폰 UI RPC — 메모 수정 · 전체 복사 · 한 줄 삭제 · 저장
+  const memo0 = s8.memos[0] as {id: string; text: string}
+  s8 = (await f8.request("updateMemo", {id: memo0.id, text: "약국 들르기 (수정)"})) as AppState
+  assert.equal(s8.memos[0]?.text, "약국 들르기 (수정)", "v1.6.0: updateMemo edits the memo")
+  const copyBefore8 = f8.calls.filter((c) => c.api === "system.copyToClipboard").length
+  const memoCopyRes = (await f8.request("copyMemos", {})) as {ok: boolean}
+  assert.equal(memoCopyRes.ok, true, "v1.6.0: copyMemos ok")
+  assert.equal(
+    f8.calls.filter((c) => c.api === "system.copyToClipboard").pop()?.args[0],
+    s8.memos.map((m) => m.text).join("\n"),
+    "v1.6.0: copyMemos copies every memo line (not farm records)",
+  )
+  assert.equal(f8.calls.filter((c) => c.api === "system.copyToClipboard").length, copyBefore8 + 1)
+  const memoToRemove = s8.memos[1] as {id: string}
+  s8 = (await f8.request("removeMemo", {id: memoToRemove.id})) as AppState
+  assert.equal(s8.memos.length, 3, "v1.6.0: removeMemo deletes one memo")
+  const saved8 = JSON.parse(f8.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(saved8.memos.length, 3, "v1.6.0: memos are persisted in state storage")
+  assert.equal(saved8.memos[0]?.text, "약국 들르기 (수정)")
+
+  // 20i) 🔍 조회 내역 — DB 없을 때는 기록 안 함, 조회할 때마다 시간·농장·상태·KPN 요약이 쌓임
+  await hear(f8, "조회 3157")
+  s8 = await stateOf(f8)
+  assert.equal(s8.lookupHistory.length, 0, "v1.6.0: no-DB lookup adds no 조회 내역")
+  await hear(f8, "닫아")
+  s8 = (await f8.request("loadCowDb", {text: JSON.stringify(dbDoc)})) as AppState
+  assert.equal(s8.cowDb?.count, 6, "v1.6.0: cow DB loaded for lookup-history checks")
+  await hear(f8, "조회 3157")
+  s8 = await stateOf(f8)
+  assert.equal(s8.lookupHistory.length, 1, "v1.6.0: voice lookup is logged")
+  let e0 = s8.lookupHistory[0] as LookupEntry
+  assert.equal(e0.n, "3157")
+  assert.equal(e0.total, 2)
+  assert.equal(e0.matches.length, 2)
+  assert.equal(e0.via, "voice")
+  assert.ok(e0.at > 0, "v1.6.0: lookup log has a timestamp")
+  assert.equal(e0.farm ?? null, null, "multi-match lookup has no single farm")
+  assert.match(e0.summary, /2건/, "v1.6.0: summary carries the match count")
+  assert.match(e0.summary, /가람목장/, "v1.6.0: summary names the farm")
+  assert.match(e0.summary, /KPN 9001/, "v1.6.0: summary carries the KPN")
+  assert.match(e0.summary, /수정완료/, "v1.6.0: summary carries the status")
+  assert.equal(s8.notes.length, 3, "v1.6.0: lookup never enters farm records")
+  assert.equal(s8.memos.length, 3, "v1.6.0: lookup never enters memos")
+  await hear(f8, "닫아")
+  await hear(f8, "4496 조회")
+  s8 = await stateOf(f8)
+  assert.equal(s8.lookupHistory.length, 2, "v1.6.0: a new lookup is prepended")
+  e0 = s8.lookupHistory[0] as LookupEntry
+  assert.equal(e0.n, "4496")
+  assert.equal(e0.farm, "다솜목장", "v1.6.0: single match logs its farm")
+  assert.equal(e0.total, 1)
+  assert.match(e0.summary, /다솜목장/)
+  assert.match(e0.summary, /수정완료/)
+  assert.match(e0.summary, /KPN 9003/)
+  assert.match(e0.summary, /수정 \d+\/\d+/, "v1.6.0: summary includes the last insemination date")
+  await hear(f8, "닫아")
+  await hear(f8, "4496 조회")
+  s8 = await stateOf(f8)
+  assert.equal(s8.lookupHistory.length, 2, "v1.6.0: same lookup within 60s updates the newest entry instead of duplicating")
+  await hear(f8, "닫아")
+  await hear(f8, "9999 조회")
+  s8 = await stateOf(f8)
+  assert.equal(s8.lookupHistory.length, 3, "v1.6.0: unmatched number is logged too")
+  assert.equal(s8.lookupHistory[0]?.total, 0)
+  assert.equal(s8.lookupHistory[0]?.summary, "등록된 개체 없음")
+  await hear(f8, "닫아")
+
+  // 20j) 폰 조회(lookupCow)도 via:"phone" 으로 기록 · viewLookup 은 기록 추가 없이 안경에 다시 띄움 · 복사 · 삭제
+  s8 = (await f8.request("lookupCow", {query: "나래목장 3157"})) as AppState
+  assert.equal(s8.lookupHistory.length, 4, "v1.6.0: phone lookupCow logs too")
+  assert.equal(s8.lookupHistory[0]?.via, "phone")
+  assert.equal(s8.lookupHistory[0]?.farm, "나래목장")
+  s8 = (await f8.request("closeHistory", {})) as AppState
+  const targetEntry = s8.lookupHistory.find((l) => l.n === "4496") as LookupEntry
+  s8 = (await f8.request("viewLookup", {id: targetEntry.id})) as AppState
+  assert.equal(s8.history?.n, "4496", "v1.6.0: viewLookup re-opens the logged cow on the glasses")
+  assert.equal(s8.history?.lines[0], "🐂 4496 · 다솜목장 (3303-4496-3)", "v1.6.0: history lines rebuilt from the log entry")
+  assert.equal(s8.lookupHistory.length, 4, "v1.6.0: viewLookup does not add a new log entry")
+  s8 = (await f8.request("closeHistory", {})) as AppState
+  const cBefore = f8.calls.filter((c) => c.api === "system.copyToClipboard").length
+  const copyOne = (await f8.request("copyLookup", {id: targetEntry.id})) as {ok: boolean}
+  assert.equal(copyOne.ok, true, "v1.6.0: copyLookup ok")
+  assert.equal(
+    f8.calls.filter((c) => c.api === "system.copyToClipboard").pop()?.args[0],
+    `🐂 4496 · 다솜목장\n${targetEntry.summary}`,
+    "v1.6.0: copyLookup copies number + summary",
+  )
+  assert.equal(f8.calls.filter((c) => c.api === "system.copyToClipboard").length, cBefore + 1)
+  const copyAllRes = (await f8.request("copyLookups", {})) as {ok: boolean}
+  assert.equal(copyAllRes.ok, true, "v1.6.0: copyLookups ok")
+  assert.equal(
+    String(f8.calls.filter((c) => c.api === "system.copyToClipboard").pop()?.args[0] || "").split("\n").length,
+    8,
+    "v1.6.0: copyLookups copies every logged entry (2 lines each)",
+  )
+  const saved8b = JSON.parse(f8.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(saved8b.lookupHistory.length, 4, "v1.6.0: lookup history is persisted in state storage")
+  s8 = (await f8.request("removeLookup", {id: targetEntry.id})) as AppState
+  assert.equal(s8.lookupHistory.length, 3, "v1.6.0: removeLookup deletes one entry")
+
+  // 20k) "다 지워" 는 체크리스트·현장 기록·메모를 비우고 조회 내역은 유지 · 재시작해도 메모와 조회 내역이 남는다
+  await hear(f8, "다 지워")
+  s8 = await stateOf(f8)
+  assert.equal(s8.items.length, 0)
+  assert.equal(s8.notes.length, 0, "v1.6.0: 다 지워 clears farm records")
+  assert.equal(s8.memos.length, 0, "v1.6.0: 다 지워 clears the memo collection too")
+  assert.equal(s8.lookupHistory.length, 3, "v1.6.0: 다 지워 keeps the lookup history log")
+  await expireVoiceFlashForTest()
+  await f8.settled(20)
+  assert.equal(board(f8).lines[1], '🎙 대기 중 — "기록 …" 또는 개체번호로 시작', "v1.6.0: idle board after clearing all")
+  await hear(f8, "메모 다시 확인")
+  s8 = await stateOf(f8)
+  const persisted = JSON.parse(f8.storage.get("pickleG2.state.v1") as string) as AppState
+  assert.equal(persisted.memos.length, 1, "v1.6.0: new memo after clear is persisted")
+  assert.equal(persisted.lookupHistory.length, 3)
+  const f9 = fakeSession<Channels>({storage: {"pickleG2.state.v1": JSON.stringify(persisted)}})
+  f9.connect(true, "Even Realities G2")
+  await startMiniapp(f9.session)
+  await f9.settled(20)
+  setCapabilities(f9, G2_CAPS)
+  await f9.settled(20)
+  const s9 = (await f9.request("getState", {})) as AppState
+  assert.equal(s9.memos.length, 1, "v1.6.0: memos survive a restart via session.storage")
+  assert.equal(s9.memos[0]?.text, "다시 확인")
+  assert.equal(s9.lookupHistory.length, 3, "v1.6.0: lookup history survives a restart via session.storage")
+  assert.equal(s9.notes.length, 0)
+  await f9.request("clearMemos", {})
+  await f9.request("clearLookups", {})
+
+  stopTimersForTest()
+
   console.log(
     "smoke test OK —",
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.5.1 glasses never show chatter — only dictation previews/results; v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.6.0 메모 … separate memo collection 🗒 + 🔍 lookup history; v1.5.1 glasses never show chatter; v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 

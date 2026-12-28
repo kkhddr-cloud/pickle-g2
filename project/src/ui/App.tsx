@@ -3,8 +3,8 @@ import type {AppState, DictateFilter, ScreenRows, ScrollSpeed, Settings} from ".
 import {SCREEN_ROWS_LABEL, SCREEN_ROWS_VALUES} from "../shared/scroll"
 
 const FILTER_OPTIONS: Array<{value: DictateFilter; label: string; example: string}> = [
-  {value: "smart", label: "기록·감정·수정만 (자동)", example: '"3745 감정 임신" / "3745 수정 1624" / "3745 처치 피지" / "일정 내일 3시 치과"'},
-  {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "9104 임신 기록해줘"'},
+  {value: "smart", label: "기록·감정·수정만 (자동)", example: '"3745 감정 임신" / "3745 수정 1624" / "3745 처치 피지" / "일정 내일 3시 치과" / "메모 우유 사기"'},
+  {value: "trigger", label: '호출어 "기록/메모"', example: '"기록 3745 1624" / "메모 우유 사기" / "9104 임신 기록해줘"'},
   {value: "all", label: "🎙 전부 받아쓰기", example: '"오늘 날씨 좋네"도 그대로 저장'},
 ]
 
@@ -38,6 +38,27 @@ function formatTime(ts: number): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${hm}`
 }
 
+/** v1.6.0 — is this farm record a 📅 일정 line (saved as "📅 [일정] …")? */
+function isScheduleText(text: string): boolean {
+  return text.indexOf("📅") === 0 || text.indexOf("[일정]") !== -1
+}
+
+type RecordBadge = {label: string; cls: string}
+
+/** v1.6.0 — colored badge for one farm record row (감정 · 수정 · 처치 · 비육 · 분만 · 📅 일정). */
+function recordBadgeOf(text: string): RecordBadge {
+  if (isScheduleText(text)) return {label: "📅 일정", cls: "schedule"}
+  if (/^===\s*.+\s*===$/.test(text.trim())) return {label: "🏠 농장", cls: "farm"}
+  const t = text.replace(/\s+/g, "")
+  if (t.indexOf("재감정") !== -1 || t.indexOf("감정") !== -1) return {label: "감정", cls: "exam"}
+  if (t.indexOf("수정") !== -1) return {label: "수정", cls: "ai"}
+  if (/(처치|피지|주사|사이더|지엔)/.test(t)) return {label: "처치", cls: "treat"}
+  if (t.indexOf("비육") !== -1) return {label: "비육", cls: "fatten"}
+  if (t.indexOf("분만") !== -1) return {label: "분만", cls: "calve"}
+  if (t.indexOf("완료") !== -1 || t.indexOf("체크") !== -1) return {label: "✓ 체크", cls: "check"}
+  return {label: "기록", cls: "record"}
+}
+
 export function App() {
   const [state, setState] = useState<AppState | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -45,6 +66,9 @@ export function App() {
   const [pasteText, setPasteText] = useState("")
   const [confirmClear, setConfirmClear] = useState(false)
   const [confirmClearNotes, setConfirmClearNotes] = useState(false)
+  const [confirmClearMemos, setConfirmClearMemos] = useState(false)
+  const [confirmClearLookups, setConfirmClearLookups] = useState(false)
+  const [recordTab, setRecordTab] = useState<"all" | "record" | "schedule">("all")
   const [newKeyword, setNewKeyword] = useState("")
   const [newApp, setNewApp] = useState("")
   const [showSettings, setShowSettings] = useState(false)
@@ -99,6 +123,8 @@ export function App() {
   const s = state
   const items = s.items
   const notes = s.notes || []
+  const memos = s.memos || []
+  const lookupHistory = s.lookupHistory || []
   const total = items.length
   const done = items.filter((it) => it.done).length
   const pages = Math.max(1, s.pages || 1)
@@ -110,8 +136,14 @@ export function App() {
   const notesPages = Math.max(1, s.notesPages || 1)
   const notesPage = Math.min(Math.max(0, s.notesPage || 0), notesPages - 1)
   const notesText = notes.map((n) => n.text).join("\n")
+  // v1.6.0 — 🗒 메모 모음 ("메모 …" 명령 전용) · 📝 현장 기록 모음 (기록 · 📅 일정)
+  const recentMemos = [...memos].reverse()
+  const memosText = memos.map((m) => m.text).join("\n")
+  const scheduleNotes = notes.filter((n) => isScheduleText(n.text))
+  const farmRecords = notes.filter((n) => !isScheduleText(n.text))
+  const tabNotes = recordTab === "schedule" ? scheduleNotes : recordTab === "record" ? farmRecords : notes
   // Newest dictated line first, so the phone list shows it without scrolling.
-  const recentNotes = [...notes].reverse()
+  const recentNotes = [...tabNotes].reverse()
   const curFilter = filterInfo(s.settings.dictateFilter)
   const dictateOn = s.settings.dictateEnabled !== false
   const dictateExample = curFilter.example
@@ -191,6 +223,112 @@ export function App() {
     void run(mentra.request("clearNotes", {}))
   }
 
+  // v1.6.0 — 🗒 메모 모음 · 🔍 조회 내역
+  const onClearMemos = (): void => {
+    if (!confirmClearMemos) {
+      setConfirmClearMemos(true)
+      setTimeout(() => setConfirmClearMemos(false), 3000)
+      return
+    }
+    setConfirmClearMemos(false)
+    setEditingId(null)
+    void run(mentra.request("clearMemos", {})).then(() => showToast("메모 모두 비움"))
+  }
+
+  const onClearLookups = (): void => {
+    if (!confirmClearLookups) {
+      setConfirmClearLookups(true)
+      setTimeout(() => setConfirmClearLookups(false), 3000)
+      return
+    }
+    setConfirmClearLookups(false)
+    void run(mentra.request("clearLookups", {})).then(() => showToast("조회 내역 비움"))
+  }
+
+  const copyMemos = async (): Promise<void> => {
+    if (memos.length === 0) {
+      showToast("메모가 없어요")
+      return
+    }
+    try {
+      const res = await mentra.request("copyMemos", {})
+      if (res.ok) {
+        showToast("메모 복사됨!")
+        return
+      }
+      throw new Error(res.error || "copy failed")
+    } catch {
+      try {
+        await navigator.clipboard.writeText(memosText)
+        showToast("메모 복사됨!")
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e))
+        showToast("복사 실패")
+      }
+    }
+  }
+
+  const removeMemo = async (id: string): Promise<void> => {
+    if (editingId === id) cancelEdit()
+    await run(mentra.request("removeMemo", {id}))
+  }
+
+  const viewLookup = (id: string): void => {
+    void run(mentra.request("viewLookup", {id}))
+    showToast("안경에 이력 띄움")
+  }
+
+  const removeLookup = (id: string): void => {
+    void run(mentra.request("removeLookup", {id}))
+  }
+
+  const copyLookup = async (id: string): Promise<void> => {
+    const entry = lookupHistory.find((l) => l.id === id)
+    const fallback = entry ? `🐂 ${entry.n}${entry.farm ? ` · ${entry.farm}` : ""}\n${entry.summary}`.trim() : ""
+    try {
+      const res = await mentra.request("copyLookup", {id})
+      if (res.ok) {
+        showToast("복사됨!")
+        return
+      }
+      throw new Error(res.error || "copy failed")
+    } catch {
+      try {
+        await navigator.clipboard.writeText(fallback)
+        showToast("복사됨!")
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e))
+        showToast("복사 실패")
+      }
+    }
+  }
+
+  const copyAllLookups = async (): Promise<void> => {
+    if (lookupHistory.length === 0) {
+      showToast("조회 내역이 없어요")
+      return
+    }
+    const fallback = lookupHistory
+      .map((l) => `🐂 ${l.n}${l.farm ? ` · ${l.farm}` : ""}\n${l.summary}`.trim())
+      .join("\n")
+    try {
+      const res = await mentra.request("copyLookups", {})
+      if (res.ok) {
+        showToast("조회 내역 복사됨!")
+        return
+      }
+      throw new Error(res.error || "copy failed")
+    } catch {
+      try {
+        await navigator.clipboard.writeText(fallback)
+        showToast("조회 내역 복사됨!")
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e))
+        showToast("복사 실패")
+      }
+    }
+  }
+
   const updateSettings = (patch: Partial<Settings>): void => {
     void run(mentra.request("setSettings", {settings: {...s.settings, ...patch}}))
   }
@@ -261,7 +399,9 @@ export function App() {
     const t = editText.replace(/\s+/g, " ").trim()
     if (!t) return
     cancelEdit()
-    await run(mentra.request("updateNote", {id, text: t}))
+    // v1.6.0 — editingId may belong to a memo (🗒) or a farm record (📝).
+    if (memos.some((m) => m.id === id)) await run(mentra.request("updateMemo", {id, text: t}))
+    else await run(mentra.request("updateNote", {id, text: t}))
   }
 
   const removeNote = async (id: string): Promise<void> => {
@@ -295,7 +435,7 @@ export function App() {
     s.lastVoice ||
     (s.settings.voiceControl
       ? s.settings.dictateEnabled
-        ? `말해보세요: ${curFilter.example} · "3745 완료" · "조회 3157" · "스크롤 멈춰/켜" · "다음" · "피클로 보내" · "새로 시작"`
+        ? `말해보세요: "메모 우유 사기" · ${curFilter.example} · "3745 완료" · "조회 3157" · "스크롤 멈춰/켜" · "다음" · "피클로 보내" · "새로 시작"`
         : '받아쓰기 꺼짐 — "3745 완료" 체크는 됨 · "받아쓰기 켜"로 켜기'
       : "음성 체크 꺼짐 (설정에서 켜기)")
 
@@ -433,6 +573,7 @@ export function App() {
           </button>
           <span className="pill count">
             ✓ {done}/{total} · 📝 {notes.length}
+            {memos.length > 0 ? ` · 🗒 ${memos.length}` : ""}
           </span>
           {s.activeFarm ? <span className="pill on">🏠 {s.activeFarm}</span> : null}
           {pages > 1 ? (
@@ -595,6 +736,80 @@ export function App() {
         </div>
       </section>
 
+      {/* ── 1.7) 🗒 메모 모음 (v1.6.0 — "메모 …" 명령 전용, 현장 기록과 분리) ── */}
+      <section className="card memo-card">
+        <div className="card-head">
+          <h2>🗒 메모 모음</h2>
+          <span className="muted small">{memos.length}개 · 안경에 "메모 …"라고 말한 것만</span>
+        </div>
+        <div className="big-actions">
+          <button type="button" className="btn primary big" onClick={() => void copyMemos()}>
+            메모 전체 복사
+          </button>
+          <button
+            type="button"
+            className={`btn ${confirmClearMemos ? "danger" : "ghost"} big`}
+            onClick={onClearMemos}
+          >
+            {confirmClearMemos ? "정말 메모 모두 지우기" : "메모 모두 비우기"}
+          </button>
+        </div>
+        {memos.length === 0 ? (
+          <p className="muted">
+            안경 보고 <b>"메모 …"</b>라고 말하면 여기에만 따로 모여요. 예: <b>"메모 우유 사기"</b> ·{" "}
+            <b>"메모 내일 9시 농협"</b> — 현장 기록(📝)과 섞이지 않습니다. 말하는 중에는 안경에{" "}
+            <b>🎙 메모: …</b> 로 미리 보이고, 저장되면 맨 아래 <b>🗒 …</b> 줄로 보입니다.
+          </p>
+        ) : (
+          <div className="items">
+            {recentMemos.map((m, i) => (
+              <div className="item note memo" key={m.id}>
+                {editingId === m.id ? (
+                  <div className="note-edit">
+                    <input
+                      className="input"
+                      type="text"
+                      value={editText}
+                      autoFocus
+                      onChange={(e) => setEditText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void saveEdit(m.id)
+                        else if (e.key === "Escape") cancelEdit()
+                      }}
+                    />
+                    <button type="button" className="btn primary small-btn" onClick={() => void saveEdit(m.id)}>
+                      저장
+                    </button>
+                    <button type="button" className="btn ghost small-btn" onClick={cancelEdit}>
+                      취소
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <button type="button" className="item-main" onClick={() => startEdit(m.id, m.text)}>
+                      <span className="rec-badge memo-badge">🗒 메모</span>
+                      <span className="text">
+                        {i === 0 ? <span className="note-new">최신</span> : null}
+                        {m.text}
+                      </span>
+                      <span className="note-time">{formatTime(m.ts)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="item-del"
+                      aria-label="이 메모 지우기"
+                      onClick={() => void removeMemo(m.id)}
+                    >
+                      ✕
+                    </button>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* ── 1.5) 📄 긴 글 · 피클 답변 안경에 띄우기 (v1.2.0) ───────── */}
       <section className="card doc-card">
         <div className="card-head">
@@ -652,12 +867,13 @@ export function App() {
         </p>
       </section>
 
-      {/* ── 2) 현장 받아쓰기 (체크리스트와 항상 함께) ─────────── */}
-      <section className="card">
+      {/* ── 2) 📝 현장 기록 모음 (기록·감정·수정·처치·비육·분만 + 📅 일정, v1.6.0) ── */}
+      <section className="card records-card">
         <div className="card-head">
-          <h2>현장 받아쓰기</h2>
+          <h2>📝 현장 기록 모음</h2>
           <span className="muted small">
-            📝 {notes.length}줄 · 최신순{notesPages > 1 ? ` · ${notesPage + 1}/${notesPages}쪽` : ""}
+            📝 {notes.length}줄 · 최신순{scheduleNotes.length > 0 ? ` · 📅 일정 ${scheduleNotes.length}` : ""}
+            {notesPages > 1 ? ` · ${notesPage + 1}/${notesPages}쪽` : ""}
           </span>
         </div>
 
@@ -670,7 +886,7 @@ export function App() {
           </div>
         ) : null}
 
-        {/* 받아쓰기 ON/OFF + 돈 받아쓰기 신호 3종 칩 — 현장 1탭 전환 */}
+        {/* 받아쓰기 ON/OFF + 받아쓰기 신호 3종 칩 — 현장 1탭 전환 */}
         <div className="dictate-controls">
           <button
             type="button"
@@ -697,7 +913,7 @@ export function App() {
             {dictateOn
               ? `지금 신호: ${curFilter.label} — 예: ${dictateExample}`
               : '받아쓰기 꺼짐 — "3745 완료/취소" 체크 명령만 동작합니다.'}{" "}
-            말로도 <b>"받아쓰기 켜"</b> / <b>"받아쓰기 꺼"</b>.
+            말로도 <b>"받아쓰기 켜"</b> / <b>"받아쓰기 꺼"</b>. <b>"메모 …"</b>는 🗒 메모 모음으로 따로 모입니다.
           </p>
         </div>
 
@@ -716,19 +932,51 @@ export function App() {
           </div>
         ) : null}
 
+        {/* v1.6.0 — 현장 기록 종류: 전체 / 📝 기록 / 📅 일정 */}
+        <div className="filter-chips record-tabs" role="group" aria-label="현장 기록 종류">
+          <button
+            type="button"
+            className={`fchip ${recordTab === "all" ? "on" : ""}`}
+            aria-pressed={recordTab === "all"}
+            onClick={() => setRecordTab("all")}
+          >
+            전체 {notes.length}
+          </button>
+          <button
+            type="button"
+            className={`fchip ${recordTab === "record" ? "on" : ""}`}
+            aria-pressed={recordTab === "record"}
+            onClick={() => setRecordTab("record")}
+          >
+            📝 기록 {farmRecords.length}
+          </button>
+          <button
+            type="button"
+            className={`fchip ${recordTab === "schedule" ? "on" : ""}`}
+            aria-pressed={recordTab === "schedule"}
+            onClick={() => setRecordTab("schedule")}
+          >
+            📅 일정 {scheduleNotes.length}
+          </button>
+        </div>
+
         <div className="big-actions">
           <button type="button" className="btn primary big" onClick={() => void copyAll()}>
-            전체 복사
+            기록 전체 복사
           </button>
           <button type="button" className="btn big share" onClick={() => void shareAll()}>
             피클로 공유
           </button>
         </div>
 
-        {notes.length === 0 ? (
+        {tabNotes.length === 0 ? (
           <p className="muted">
             {!dictateOn ? (
               <>받아쓰기가 꺼져 있어요. 위 <b>받아쓰기 ON</b>을 누르거나 "받아쓰기 켜"라고 말하세요.</>
+            ) : recordTab === "schedule" ? (
+              <>📅 일정으로 저장된 기록이 없어요. 예: <b>"일정 내일 오후 3시 치과"</b></>
+            ) : recordTab === "record" ? (
+              <>현장 기록이 없어요. 예: {dictateExample}</>
             ) : (
               <>
                 안경 보고 말하면 체크리스트 옆에 바로 받아씁니다. 모드 전환 필요 없음.
@@ -739,53 +987,57 @@ export function App() {
           </p>
         ) : (
           <div className="items">
-            {recentNotes.map((n, i) => (
-              <div className="item note" key={n.id}>
-                {editingId === n.id ? (
-                  <div className="note-edit">
-                    <input
-                      className="input"
-                      type="text"
-                      value={editText}
-                      autoFocus
-                      onChange={(e) => setEditText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void saveEdit(n.id)
-                        else if (e.key === "Escape") cancelEdit()
-                      }}
-                    />
-                    <button type="button" className="btn primary small-btn" onClick={() => void saveEdit(n.id)}>
-                      저장
-                    </button>
-                    <button type="button" className="btn ghost small-btn" onClick={cancelEdit}>
-                      취소
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <button type="button" className="item-main" onClick={() => startEdit(n.id, n.text)}>
-                      <span className="text">
-                        {i === 0 && notesPage === 0 ? <span className="note-new">최신</span> : null}
-                        {n.text}
-                      </span>
-                      <span className="note-time">{formatTime(n.ts)}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="item-del"
-                      aria-label="이 받아쓰기 지우기"
-                      onClick={() => void removeNote(n.id)}
-                    >
-                      ✕
-                    </button>
-                  </>
-                )}
-              </div>
-            ))}
+            {recentNotes.map((n, i) => {
+              const badge = recordBadgeOf(n.text)
+              return (
+                <div className="item note" key={n.id}>
+                  {editingId === n.id ? (
+                    <div className="note-edit">
+                      <input
+                        className="input"
+                        type="text"
+                        value={editText}
+                        autoFocus
+                        onChange={(e) => setEditText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void saveEdit(n.id)
+                          else if (e.key === "Escape") cancelEdit()
+                        }}
+                      />
+                      <button type="button" className="btn primary small-btn" onClick={() => void saveEdit(n.id)}>
+                        저장
+                      </button>
+                      <button type="button" className="btn ghost small-btn" onClick={cancelEdit}>
+                        취소
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button type="button" className="item-main" onClick={() => startEdit(n.id, n.text)}>
+                        <span className={`rec-badge ${badge.cls}`}>{badge.label}</span>
+                        <span className="text">
+                          {i === 0 && notesPage === 0 ? <span className="note-new">최신</span> : null}
+                          {n.text}
+                        </span>
+                        <span className="note-time">{formatTime(n.ts)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="item-del"
+                        aria-label="이 현장 기록 지우기"
+                        onClick={() => void removeNote(n.id)}
+                      >
+                        ✕
+                      </button>
+                    </>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
 
-        {notesPages > 1 ? (
+        {recordTab === "all" && notesPages > 1 ? (
           <div className="pager">
             <button
               type="button"
@@ -815,12 +1067,76 @@ export function App() {
             className={`btn ${confirmClearNotes ? "danger" : "ghost"}`}
             onClick={onClearNotes}
           >
-            {confirmClearNotes ? "정말 모두 비우기" : "받아쓰기 모두 비우기"}
+            {confirmClearNotes ? "정말 모두 비우기" : "현장 기록 모두 비우기"}
           </button>
         </div>
       </section>
 
-      {/* ── 2.5) 개체 이력 DB (v1.1.0) ─────────────────────────── */}
+      {/* ── 2.4) 🔍 조회 내역 (v1.6.0 — 개체 조회 로그) ───────────── */}
+      <section className="card lookup-card">
+        <div className="card-head">
+          <h2>🔍 조회 내역</h2>
+          <span className="muted small">{lookupHistory.length}건 · 최신순 · 줄을 누르면 안경에 다시 띄워요</span>
+        </div>
+        <div className="big-actions">
+          <button type="button" className="btn ghost big" onClick={() => void copyAllLookups()}>
+            내역 전체 복사
+          </button>
+          <button
+            type="button"
+            className={`btn ${confirmClearLookups ? "danger" : "ghost"} big`}
+            onClick={onClearLookups}
+          >
+            {confirmClearLookups ? "정말 내역 모두 지우기" : "내역 지우기"}
+          </button>
+        </div>
+        {lookupHistory.length === 0 ? (
+          <p className="muted">
+            안경에 대고 개체번호를 조회하면(<b>"조회 3745"</b> · <b>"3745번"</b> · <b>"다솜목장 4496"</b>) 시간 · 농장 ·
+            상태 · KPN 요약과 함께 여기에 쌓입니다.
+          </p>
+        ) : (
+          <div className="items">
+            {lookupHistory.map((l) => (
+              <div className="item lookup" key={l.id}>
+                <button
+                  type="button"
+                  className="item-main lookup-main"
+                  onClick={() => viewLookup(l.id)}
+                  title="안경에 다시 띄우기"
+                >
+                  <span className="lookup-num">{l.n}</span>
+                  <span className="lookup-body">
+                    <span className="lookup-meta">
+                      {l.farm ? `${l.farm} · ` : ""}
+                      {formatTime(l.at)} · {l.via === "voice" ? "🎙 음성" : "📱 폰"}
+                    </span>
+                    <span className="lookup-sum">{l.summary}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="item-side"
+                  aria-label="이 조회 복사"
+                  onClick={() => void copyLookup(l.id)}
+                >
+                  복사
+                </button>
+                <button
+                  type="button"
+                  className="item-del"
+                  aria-label="이 조회 내역 지우기"
+                  onClick={() => removeLookup(l.id)}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* ── 2.5) 개체 이력 DB (v1.1.0) ────────────── */}
       <section className="card">
         <div className="card-head">
           <h2>🐄 개체 이력 DB</h2>
@@ -1018,7 +1334,7 @@ export function App() {
               <span>음성 체크 · 현장 받아쓰기 (안경 마이크)</span>
             </label>
             <p className="muted small">
-              안경 마이크에 대고 <b>"3745 완료"</b>, <b>"3745 취소"</b>, {curFilter.example}, <b>"다음 페이지"</b>,{" "}
+              안경 마이크에 대고 <b>"3745 완료"</b>, <b>"3745 취소"</b>, {curFilter.example}, <b>"메모 우유 사기"</b>, <b>"다음 페이지"</b>,{" "}
               <b>"방금 삭제"</b>, <b>"화면 숨겨"</b>, <b>"되돌리기"</b>, <b>"받아쓰기 켜/꺼"</b>, <b>"피클로 보내"</b>,{" "}
               <b>"새로 시작"</b>처럼 말합니다. 받아쓰기 신호
               필터는 받아쓰기 카드 위 칩에서 1탭으로 바꿉니다. 개체 이력은 <b>"조회 3157"</b> · <b>"3157번"</b> ·{" "}
@@ -1152,15 +1468,15 @@ export function App() {
 
       {/* ── 6) 안경 조작 도움말 ─────────────────────────────────── */}
       <section className="card help">
-        <h2>안경 화면 (자동 스크롤 · 잡담 미표시 v1.5.1)</h2>
+        <h2>안경 화면 (자동 스크롤 · 잡담 미표시 · 메모 분리 v1.6.0)</h2>
         <ul>
-          <li>머리글 1줄: <b>✓완료/전체 · 📝메모수 · 🎙자동|대기|전체|꺼짐</b> + 스크롤 중이면 <b>[2/5]</b> 진행 표시</li>
-          <li><b>음성 피드백 (v1.5.1)</b>: 안경에는 <b>받아쓰기로 저장될 말만</b> 보입니다. 말하는 중에 받아쓰기로 넘어갈 문구(예: <b>🎙 3745 감정 임신</b>)가 머리글에 4초 먼저 보이고, 저장되면 맨 아래에 <b>📝 [문구]</b> 줄이 바로 보입니다. 잡담처럼 필터에서 걸러질 말은 <b>안경 머리글에도, 저장에도 남지 않고</b> 폰 받아쓰기 카드에만 알려 줍니다 (v1.4.0의 <b>🎙 필터됨</b> 안경 표시는 없앴습니다)</li>
+          <li>머리글 1줄: <b>✓완료/전체 · 📝기록수 · 🗒메모수 · 🎙자동|대기|전체|꺼짐</b> + 스크롤 중이면 <b>[2/5]</b> 진행 표시 (메모가 있을 때만 🗒 표시)</li>
+          <li><b>음성 피드백 (v1.5.1 · v1.6.0)</b>: 안경에는 <b>받아쓰기로 저장될 말만</b> 보입니다. 말하는 중에 받아쓰기로 넘어갈 문구(예: <b>🎙 3745 감정 임신</b>, 메모는 <b>🎙 메모: 우유 사기</b>)가 머리글에 4초 먼저 보이고, 저장되면 맨 아래에 현장 기록은 <b>📝 [문구]</b>, 메모는 <b>🗒 [문구]</b> 줄이 바로 보입니다. 잡담처럼 필터에서 걸러질 말은 <b>안경 머리글에도, 저장에도 남지 않고</b> 폰에만 알려 줍니다 (v1.4.0의 <b>🎙 필터됨</b> 안경 표시는 없앴습니다)</li>
           <li>한 화면을 세로 전체(288px)로 꽉 채워 <b>기본 7줄(머리글 1 + 본문 6)</b> — 호스트가 실제 줄 수를 알려 주면 그 최대치를 쓰고, 폰에서 <b>자동(최대) / 5줄 / 6줄 / 7줄 / 8줄</b>로 바로 조절할 수 있습니다</li>
           <li>긴 줄은 한글 약 27자(영문·숫자 섞이면 35~45자)로 자동 줄바꿈되고, 한 화면을 넘으면 <b>자동 스크롤</b>로 한 줄씩 내려가며 전체를 순서대로 보여 줍니다 (끝에서 잠시 멈췄다가 처음으로 순환)</li>
           <li>기본 <b>보통 2.5초</b>당 1줄 · 폰에서 <b>느리게 4초 / 보통 2.5초 / 빠르게 1.5초</b>와 ON/OFF 선택 (기본 ON)</li>
-          <li>둘 다 있으면 본문을 반으로 나눠 위쪽 체크리스트(현재 페이지) + 아래쪽 최신 받아쓰기(📝) (기본 3+3줄) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
-          <li>새 문장이 들어오면 안경은 맨 아래(최신 📝 줄)로 바로 이동합니다</li>
+          <li>둘 다 있으면 본문을 반으로 나눠 위쪽 체크리스트(현재 페이지) + 아래쪽 최신 현장 기록(📝)·메모(🗒) (기본 3+3줄) · 체크리스트만 있으면 6줄, 받아쓰기만 있으면 최신 6줄</li>
+          <li>새 문장이 들어오면 안경은 맨 아래(최신 📝/🗒 줄)로 바로 이동합니다</li>
         </ul>
         <h2>안경 조작법 (G2)</h2>
         <ul>
@@ -1175,8 +1491,14 @@ export function App() {
         <h2>음성 명령 (안경 마이크) — 받아쓰기 신호 3종</h2>
         <ul>
           <li>
+            <b>🗒 메모 [내용]</b> (v1.6.0): <b>"메모 우유 사기"</b> · <b>"우유 사기 메모해"</b> · STT 오인식 <b>"매모 …"</b> 처럼
+            메모 명령어가 든 말은 현장 기록과 섞지 않고 <b>별도의 🗒 메모 모음</b>에만 저장합니다 (필터 무관, 앞·뒤 어디에 있어도 인식).
+            듣는 중에는 안경 머리글에 <b>🎙 메모: 우유 사기</b> 로 미리 보이고, 저장되면 맨 아래 <b>🗒 우유 사기</b> 줄이 바로 보입니다.
+            체크리스트 자동 체크·현장 기록(📝)·피클로 공유에는 섞이지 않습니다. 본문 없이 <b>"메모"</b>만 말하면 무시.
+          </li>
+          <li>
             <b>기록·감정·수정만 (자동)</b> (v1.5.0 기본): 목적 명령어가 명확히 든 말만 받아씀 — ① 기록 명령어
-            <b>기록·메모·피클·저장</b>이 문장 앞·뒤·중간에 붙은 말("기록 3745 1624" · "3745 임신 기록해줘" · "9104 임신 메모해" —
+            <b>기록·피클·저장</b>(그리고 <b>메모</b>는 🗒 메모 모음으로)이 문장 앞·뒤·중간에 붙은 말("기록 3745 1624" · "3745 임신 기록해줘" —
             명령어는 지우고 본문만 저장) ② <b>감정 · 수정</b>("3745 감정 임신" · "8787 감정 공태" · "3745 수정 1624" · "1234 분할 수정") ③{" "}
             <b>처치 계열</b> <b>처치 · 피지 · 주사 · 사이더 · 지엔</b>("3745 처치 피지" · "8787 주사 지엔") ④ <b>비육 · 분만</b>("1234 비육" · "5678 분만 암") ⑤{" "}
             <b>일정</b>("일정 내일 오후 3시 치과" · "12월 30일 7시 약속 일정" → 메모에 <b>📅 [일정] 내일 오후 3시 치과</b> 로 저장).
@@ -1193,8 +1515,8 @@ export function App() {
           </li>
           <li>
             <b>호출어 "기록/메모"</b>: <b>"기록 3745 1624"</b> / <b>"메모 9104 임신"</b>처럼 호출어로 시작하거나
-            끝에 <b>"… 기록"</b> / <b>"… 기록해"</b> / <b>"… 기록해줘"</b> / <b>"… 기록하자"</b> / <b>"… 메모해"</b> /{" "}
-            <b>"… 저장해"</b> 가 붙은 말만 받아씀 (명령어·구두점은 지움). 그 외 잡담은 무시.
+            끝에 <b>"… 기록"</b> / <b>"… 기록해"</b> / <b>"… 기록해줘"</b> / <b>"… 기록하자"</b> / <b>"… 저장해"</b> 가 붙은 말만 받아씀
+            (명령어·구두점은 지움 · <b>"… 메모해"</b>는 🗒 메모 모음으로). 그 외 잡담은 무시.
           </li>
           <li>
             <b>🎙 전부 받아쓰기</b>: 말한 모든 최종 발화를 받아씀(인사·잡담까지 전부 저장, 기록 명령어가 붙으면 그
@@ -1219,8 +1541,16 @@ export function App() {
           </li>
           <li>
             <b>"새로 시작"</b> / <b>"전체 삭제"</b> / <b>"모두 지워"</b> / <b>"다 지워"</b> / <b>"화면 비워"</b> /{" "}
-            <b>"메모 비워"</b> / <b>"초기화"</b> → 체크리스트와 받아쓰기 메모를 모두 비우고 안경에 "✓ 화면 비움 · 새로 시작"을 2초
-            띄운 뒤 백지로 (필터·받아쓰기 ON/OFF와 무관하게 동작, 메모에 안 쌓임)
+            <b>"메모 비워"</b> / <b>"초기화"</b> → 체크리스트·현장 기록·🗒 메모를 모두 비우고 안경에 "✓ 화면 비움 · 새로 시작"을 2초
+            띄운 뒤 백지로 (🔍 조회 내역은 유지 · 필터·받아쓰기 ON/OFF와 무관하게 동작, 기록에 안 쌓임)
+          </li>
+          <li>
+            <b>🔍 조회 내역</b> (v1.6.0): <b>"조회 3157"</b>·<b>"3157번"</b>·<b>"다솜목장 4496"</b>처럼 안경이나 폰에서 개체를 조회할 때마다
+            시간·농장·번호·상태·KPN 요약이 폰의 <b>🔍 조회 내역</b>에 따로 쌓입니다. 줄을 누르면 안경에 다시 띄우고, <b>복사</b> 버튼으로
+            한 건씩 복사, <b>내역 전체 복사</b>·<b>내역 지우기</b> 가능 (현장 기록·메모와 섞이지 않음).
+          </li>
+          <li>
+            <b>"방금 삭제"</b> / <b>"마지막 삭제"</b> / <b>"지워"</b> → 방금 저장한 현장 기록 또는 메모 중 가장 최근 줄 삭제
           </li>
           <li>
             <b>"스크롤 멈춰"</b> / <b>"스크롤 꺼"</b> → 자동 스크롤 멈춤 · <b>"스크롤 켜"</b> → 다시 켬 ·{" "}

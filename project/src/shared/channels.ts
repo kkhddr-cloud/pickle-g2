@@ -22,6 +22,34 @@ export interface DictationNote {
   ts: number
 }
 
+/**
+ * v1.6.0 — one "메모 …" line from the glasses mic. Kept apart from farm
+ * records (notes) so the phone shows a separate 🗒 메모 모음.
+ */
+export interface MemoNote {
+  id: string
+  text: string
+  ts: number
+}
+
+/** v1.6.0 — one cow lookup log entry (🔍 조회 내역), newest first. */
+export interface LookupEntry {
+  id: string
+  /** 4-digit cow number that was looked up. */
+  n: string
+  /** Farm shown for this lookup (single match farm, or the farm filter asked for). */
+  farm: string | null
+  /** When the lookup happened (ms epoch). */
+  at: number
+  /** Total matches (before the 4-entry cap). */
+  total: number
+  /** One-line summary: farm · status · KPN · last insemination date/round. */
+  summary: string
+  matches: CowRecord[]
+  /** Where the lookup came from: glasses voice or the phone lookup box. */
+  via: "voice" | "phone"
+}
+
 /** Outcome of a phone-side copy / share request. */
 export interface NotesActionResult {
   ok: boolean
@@ -162,6 +190,10 @@ export interface AppState {
   visible: boolean
   /** Dictated lines, oldest first (the newest window is always shown). */
   notes: DictationNote[]
+  /** v1.6.0 — "메모 …" command lines, oldest first (separate from farm notes). */
+  memos: MemoNote[]
+  /** v1.6.0 — cow lookup log, newest first (persisted; 🔍 조회 내역). */
+  lookupHistory: LookupEntry[]
   /** 0 = newest window (last N lines, auto-scroll), 1 = the chunk before it … */
   notesPage: number
   /** Computed by the background before it is sent to / loaded by the UI. */
@@ -226,6 +258,26 @@ export interface Channels {
   copyNotes: Rpc<Record<string, never>, NotesActionResult>
   /** Open the OS share sheet with every dictated line (session.system.share). */
   shareNotes: Rpc<{title?: string}, NotesActionResult>
+
+  // v1.6.0 — 메모 모음 · 조회 내역
+  /** Edit one memo line's text. */
+  updateMemo: Rpc<{id: string; text: string}, AppState>
+  /** Delete one memo line. */
+  removeMemo: Rpc<{id: string}, AppState>
+  /** Clear every memo line. */
+  clearMemos: Rpc<Record<string, never>, AppState>
+  /** Copy every memo line via the host clipboard. */
+  copyMemos: Rpc<Record<string, never>, NotesActionResult>
+  /** Re-open a logged lookup on the glasses (without adding a new log entry). */
+  viewLookup: Rpc<{id: string}, AppState>
+  /** Delete one lookup log entry. */
+  removeLookup: Rpc<{id: string}, AppState>
+  /** Clear the whole lookup log. */
+  clearLookups: Rpc<Record<string, never>, AppState>
+  /** Copy one lookup log entry (number + summary) via the host clipboard. */
+  copyLookup: Rpc<{id: string}, NotesActionResult>
+  /** Copy every lookup log entry via the host clipboard. */
+  copyLookups: Rpc<Record<string, never>, NotesActionResult>
 
   // v1.1.0 — 개체 이력 DB·조회
   /** Load a cow history DB from JSON text (file/paste) → saved in session.storage only. */

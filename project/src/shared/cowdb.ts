@@ -188,6 +188,34 @@ export interface HistoryRequest {
 }
 
 /**
+ * v1.6.0 — compact one-line summary of a lookup for the phone's 🔍 조회 내역 list
+ * (farm · status · KPN · last insemination date/days/round · note).
+ */
+export function lookupSummaryLine(matches: CowRecord[], total: number, today: string): string {
+  if (!matches || matches.length === 0) return total > 0 ? `${total}건` : "등록된 개체 없음"
+  if (matches.length === 1 && (total || 1) === 1) {
+    const c = matches[0] as CowRecord
+    const parts: string[] = []
+    if (c.f) parts.push(c.f)
+    parts.push(c.p || "-")
+    parts.push(`KPN ${c.k || "-"}`)
+    const days = dayTag(c.ai, today)
+    const aiText = c.ai ? `수정 ${shortDate(c.ai)}${days ? ` ${days}` : ""}` : ""
+    const roundText = c.r > 0 ? `${c.r}차` : ""
+    const when = [aiText, roundText].filter(Boolean).join(" ")
+    if (when) parts.push(when)
+    if (c.m) parts.push(c.m)
+    return parts.join(" · ")
+  }
+  if (matches.length === 1) {
+    const c = matches[0] as CowRecord
+    return `${total}건 · ${c.f || ""} ${c.p || "-"} · KPN ${c.k || "-"}`.trim()
+  }
+  const brief = matches.map((c) => `${c.f || ""} ${c.p || "-"} KPN ${c.k || "-"}`.trim()).join(" / ")
+  return `${total || matches.length}건 · ${brief}`
+}
+
+/**
  * Lines for the glasses history view (one board text element).
  *  - no DB loaded:   "🐂 3745 · 이력 DB 없음" / "폰에서 파일 불러오기"
  *  - no match:       "🐂 3745 · 등록된 개체 없음" / "(탭 = 목록 복귀)"
