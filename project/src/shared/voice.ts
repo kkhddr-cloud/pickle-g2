@@ -781,6 +781,10 @@ export function stripRecordCommands(normalized: string): RecordStrip {
  *     사이더·지엔) · 비육 · 분만 · 일정 명령어가 든 발화만 통과. 그 외는 모두 차단.
  *   - all: every utterance (기록 명령어가 있으면 그 명령어만 지우고 저장)
  *   - 일정 명령은 어느 필터든 "📅 [일정] 본문" 으로 저장한다.
+ *
+ * v1.5.1 — 이 반환값이 곧 "안경에 보여도 되는 말"이다. 안경 머리글의 듣는 중
+ * 미리보기(interim)는 이 함수를 통과해 반환된 문구만 띄우고, null(잡담)이면
+ * 안경 화면을 아예 바꾸지 않는다.
  */
 export function filterDictation(spoken: string, filter: DictateFilter): string | null {
   const text = normalizeDictation(spoken)

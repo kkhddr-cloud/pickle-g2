@@ -180,19 +180,19 @@ let retryCount = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 
 // v1.4.0 — short voice feedback in the glasses header.
-//  - "interim": 🎙 {듣는 중인 문구} 4초 — final이 오거나 받아쓰기 줄이 저장되면 끝.
-//  - "filtered": 🎙 필터됨: {짧은문구} 3초 — 잡담 필터(trigger/smart)가 버린 발화.
+//  - "interim": 🎙 {받아쓸 문구} 4초 — final이 오거나 받아쓰기 줄이 저장되면 끝.
+//    v1.5.1 — 받아쓰기로 저장될 말(필터 통과)만 띄운다. 잡담은 안경에 표시하지 않는다.
 //  - "banner": {문구} 2초 — "✓ 화면 비움 · 새로 시작" 같은 확인 배너.
 // The board itself stays the single text element: the flash replaces the header
 // row for its duration (idle board stays underneath).
-type VoiceFlashKind = "interim" | "filtered" | "banner"
+// v1.5.1 — 잡담 필터로 걸러진 말은 안경 머리글에 절대 띄우지 않는다(폰에만 표시).
+type VoiceFlashKind = "interim" | "banner"
 interface VoiceFlash {
   text: string
   kind: VoiceFlashKind
   until: number
 }
 const VOICE_FLASH_INTERIM_MS = 4000
-const VOICE_FLASH_FILTERED_MS = 3000
 let voiceFlash: VoiceFlash | null = null
 let voiceFlashTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -478,16 +478,11 @@ function buildBoardRows(): ViewRow[] {
 /** v1.4.0 — the idle line shown when both checklist and notes are empty (board is never blank). */
 const IDLE_LINE = '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'
 
-/** v1.4.0 — the active voice feedback line (`🎙 …` / `🎙 필터됨: …`) or null when expired. */
+/** v1.4.0 — the active voice feedback line (`🎙 {받아쓸 문구}` / banner) or null when expired. */
 function voiceFlashHeader(): string | null {
   if (!voiceFlash) return null
   if (Date.now() >= voiceFlash.until) return null
-  const label =
-    voiceFlash.kind === "filtered"
-      ? `🎙 필터됨: ${voiceFlash.text}`
-      : voiceFlash.kind === "banner"
-        ? voiceFlash.text
-        : `🎙 ${voiceFlash.text}`
+  const label = voiceFlash.kind === "banner" ? voiceFlash.text : `🎙 ${voiceFlash.text}`
   return fitWidth(label, LINE_MAX_UNITS)
 }
 
@@ -1596,12 +1591,20 @@ async function handleTranscription(data: TranscriptionData): Promise<void> {
   if (!state.settings.dictateEnabled) return
   const text = filterDictation(spoken, state.settings.dictateFilter)
   if (!text) {
-    // v1.4.0 — 잡담 필터로 걸러졌음을 안경 머리글에 3초 보여 준다 (마이크는 살아 있음).
+    // v1.5.1 — 잡담은 안경 화면에 표시하지 않는다. 폰(받아쓰기 카드)에만 알린다.
+    // (v1.4.0은 안경 머리글에 `🎙 필터됨: …` 을 3초 띄웠지만 이제 띄우지 않는다.)
     const label = shortLabel(spoken)
+    const hadFlash = voiceFlash !== null && voiceFlash.kind === "interim"
     state.voiceFiltered = {text: label, at: Date.now()}
     state.lastVoice = `🎙 필터됨: ${label} — 잡담 필터(${dictateFilterLabel(state.settings.dictateFilter)}) · 폰에서 "전부 받아쓰기"로 바꿀 수 있어요`
-    setVoiceFlash(label, "filtered", VOICE_FLASH_FILTERED_MS)
-    await renderGlasses(true)
+    // 혹시 떠 있던 받아쓰기 미리보기(interim)가 있으면 지우고 원래 머리글로 되돌린다.
+    if (hadFlash) {
+      clearVoiceFlash()
+      await sync()
+    } else {
+      // 안경은 그대로 — 폰 받아쓰기 카드만 갱신한다.
+      await sync(false)
+    }
     return
   }
   const note = appendNote(text)
@@ -1665,10 +1668,23 @@ function updateVoiceSubscription(s: TypedMiniappSession<Channels>): void {
     if (data && data.isFinal === false) {
       // v1.3.0 — interim: shown softly on the phone, never acted on.
       // v1.4.0 — 안경 머리글에도 `🎙 {듣는 중인 문구}`를 바로 4초 보여 준다.
+      // v1.5.1 — 안경에는 받아쓰기로 저장될 말(필터 통과)만 보여 준다. 잡담은 띄우지 않는다.
       if (spoken && state.settings.voiceControl) {
         state.lastVoice = `🎙 듣는 중: ${shortLabel(spoken)}`
-        setVoiceFlash(spoken, "interim", VOICE_FLASH_INTERIM_MS)
-        void renderGlasses(true)
+        const preview = state.settings.dictateEnabled
+          ? filterDictation(spoken, state.settings.dictateFilter)
+          : null
+        if (preview) {
+          setVoiceFlash(preview, "interim", VOICE_FLASH_INTERIM_MS)
+          void renderGlasses(true)
+        } else if (voiceFlash && voiceFlash.kind === "interim") {
+          // 직전에 떠 있던 받아쓰기 미리보기만 지우고 원래 머리글로 돌아간다 (배너는 유지).
+          clearVoiceFlash()
+          void renderGlasses(true)
+        } else {
+          // 안경 화면은 그대로 — 폰의 마지막 인식만 갱신한다.
+          pushState()
+        }
       }
       return
     }

@@ -42,6 +42,11 @@
  * v1.5.0: smart 명령어 확장 — 처치 계열(처치·피지·주사·사이더·지엔) · 비육 · 분만 ·
  * 일정(→ 📅 [일정] …) · 농장 [이름](활성 농장: === 구분선 + 머리글 🏠 + 조회 우선 매칭,
  * 농장 해제/전체 농장 초기화).
+ *
+ * v1.5.1: 안경에는 잡담을 표시하지 않는다 — 필터를 통과해 받아쓰기로 저장될 말만
+ * 안경에 보인다. 듣는 중(interim) 미리보기는 filterDictation 을 통과한 문구만 🎙 로
+ * 띄우고(잡담 interim 은 안경 렌더 자체를 하지 않음), 걸러진 최종 발화는 안경 머리글의
+ * `🎙 필터됨` 표시를 없애고 폰 받아쓰기 카드(state.voiceFiltered)에만 남긴다.
  */
 
 import assert from "node:assert/strict"
@@ -117,6 +122,12 @@ async function emitScrollToTop(fake: Fake) {
 
 async function stateOf(fake: Fake): Promise<AppState> {
   return (await fake.request("getState", {})) as AppState
+}
+
+/** Same shortening the background uses for the phone-side voiceFiltered label (14 chars + …). */
+function shortLabelForTest(text: string): string {
+  const t = text.trim()
+  return t.length > 14 ? `${t.slice(0, 14)}…` : t
 }
 
 /** Simulate the host announcing glasses capabilities (fakeSession has no setter). */
@@ -895,26 +906,28 @@ async function main() {
   // smart (v1.4.2 · v1.5.0 default): only 목적 명령어가 명확히 든 말만 듣는다 —
   // 기록 명령어, 감정, 수정, 처치 계열(처치·피지·주사·사이더·지엔), 비육, 분만, 일정. 
   // 업무 키워드만 있거나 숫자만 있는 말("8787 난산" · "0231 임신" · "3745 1624")은
-  // 모두 걸러지고, 안경 머리글에 `🎙 필터됨: …` 이 3초 띄워진다.
+  // 모두 걸러지고, v1.5.1부터는 안경 머리글에 아무것도 띄우지 않는다(폰에만 알림).
   st = (await fake.request("clearNotes", {})) as AppState
   st = (await fake.request("setSettings", {settings: {...st.settings, dictateEnabled: true, dictateFilter: "smart"}})) as AppState
   assert.match(board(fake).lines[0], /🎙자동$/, "header badge shows 자동 (smart)")
+  const normalSmartHeader = board(fake).lines[0] as string
 
   await hear(fake, "안녕 오늘 점심 뭐 먹지")
   st = await stateOf(fake)
   assert.equal(st.notes.length, 0, "smart: chit-chat ignored")
-  let smartHeader = board(fake).lines[0] as string
-  assert.equal(smartHeader, "🎙 필터됨: 안녕 오늘 점심 뭐 먹지", "v1.4.0: filtered speech is shown briefly in the glasses header")
+  assert.equal(board(fake).lines[0], normalSmartHeader, "v1.5.1: filtered chatter is NOT shown on the glasses header")
+  assert.equal(st.scroll?.header, normalSmartHeader, "v1.5.1: phone preview keeps the normal header too")
   assert.equal(st.voiceFiltered?.text, "안녕 오늘 점심 뭐 먹지", "phone gets the filtered phrase")
   assert.match(st.lastVoice || "", /필터됨/, "phone hint says the filter dropped it")
   await expireVoiceFlashForTest()
   await fake.settled(20)
-  assert.match(board(fake).lines[0], /🎙자동$/, "header returns to the normal count line after the flash")
+  assert.equal(board(fake).lines[0], normalSmartHeader, "header stays the normal count line")
 
   await hear(fake, "그냥 잡담이야")
   st = await stateOf(fake)
   assert.equal(st.notes.length, 0, "smart: more chit-chat ignored")
   assert.equal(st.items[1]?.done, false, "smart: ignored speech does not touch the checklist")
+  assert.equal(board(fake).lines[0], normalSmartHeader, "v1.5.1: chatter never reaches the glasses header")
   await expireVoiceFlashForTest()
   await fake.settled(20)
 
@@ -937,7 +950,8 @@ async function main() {
     st = await stateOf(fake)
     assert.equal(st.notes.length, 0, `v1.4.2 smart: "${line}" has no 기록/감정/수정 command → filtered`)
     assert.equal(st.items[1]?.done, false, `v1.4.2 smart: "${line}" does not auto-check the checklist`)
-    assert.equal(board(fake).lines[0], `🎙 필터됨: ${line}`, `v1.4.2 smart: filtered line flashes in the header: ${line}`)
+    assert.equal(board(fake).lines[0], normalSmartHeader, `v1.5.1 smart: filtered line is not shown on the glasses: ${line}`)
+    assert.equal(st.voiceFiltered?.text, shortLabelForTest(line), `phone still gets the filtered phrase: ${line}`)
     await expireVoiceFlashForTest()
     await fake.settled(20)
   }
@@ -1836,7 +1850,7 @@ async function main() {
   assert.equal(s3.voice?.lastText, "3745 완료")
   assert.equal(s3.voice?.lastFinal, true, "final utterance flagged as final")
   // v1.4.0: this bare "3745 완료" has no matching checklist item → smart filter
-  // dropped it and flashed 🎙 필터됨; end that flash so its timer cannot fire mid-section.
+  // dropped it (v1.5.1: nothing is shown on the glasses; phone only).
   assert.equal(s3.notes.length, f3NotesBefore, "v1.4.0: smart drops a check command with no matching item")
   await expireVoiceFlashForTest()
   await f3.settled(20)
@@ -1907,16 +1921,26 @@ async function main() {
     "v1.4.0: an empty board shows the idle board instead of a blank screen",
   )
 
-  // 17a) 빈 화면에서도 듣는 중(interim)이 머리글에 바로 보이고, 만료되면 대기 보드로 돌아온다.
+  // 17a) v1.5.1 — 명령어 없는 중간 결과(interim)는 안경에 띄우지 않고 폰에만 표시한다.
   await hear(f4, "임신", false)
   assert.deepEqual(
     board(f4).lines,
-    ["🎙 임신", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
-    "v1.4.0: interim transcript replaces the idle header (idle line stays underneath)",
+    ["피클 G2 · 🎙자동", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "v1.5.1: chatter interim leaves the idle board untouched on the glasses",
+  )
+  s4 = await stateOf(f4)
+  assert.match(s4.lastVoice || "", /🎙 듣는 중: 임신/, "phone still shows the interim text on 마지막 인식")
+  assert.equal(s4.notes.length, 0, "interim never stores a note")
+  assert.equal(s4.scroll?.kind, "board")
+  // 받아쓰기로 저장될 말의 interim 만 안경 머리글에 바로 4초 보인다.
+  await hear(f4, "3745 감정 임신", false)
+  assert.deepEqual(
+    board(f4).lines,
+    ["🎙 3745 감정 임신", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "v1.5.1: dictation interim replaces the idle header (idle line stays underneath)",
   )
   s4 = await stateOf(f4)
   assert.equal(s4.notes.length, 0, "interim never stores a note")
-  assert.equal(s4.scroll?.kind, "board")
   await expireVoiceFlashForTest()
   await f4.settled(20)
   assert.deepEqual(
@@ -1925,22 +1949,23 @@ async function main() {
     "the interim flash ends on the idle board (never blank)",
   )
 
-  // 17b) 잡담 필터로 걸러지면 빈 화면에서도 `🎙 필터됨: …` 이 보인다.
+  // 17b) v1.5.1 — 잡담 필터로 걸러진 말은 안경에 뜨지 않는다 (폰 받아쓰기 카드에만 알림).
   await hear(f4, "안녕하세요 테스트")
   s4 = await stateOf(f4)
   assert.equal(s4.notes.length, 0, "smart blocks a greeting")
   assert.deepEqual(
     board(f4).lines,
-    ["🎙 필터됨: 안녕하세요 테스트", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
-    "filtered greeting shown in the glasses header over the idle board",
+    ["피클 G2 · 🎙자동", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
+    "v1.5.1: filtered greeting is NOT shown on the glasses board",
   )
   assert.equal(s4.voiceFiltered?.text, "안녕하세요 테스트", "phone gets the filtered phrase for the 1-tap switch")
+  assert.match(s4.lastVoice || "", /필터됨/, "phone hint says the filter dropped it")
   await expireVoiceFlashForTest()
   await f4.settled(20)
   assert.deepEqual(
     board(f4).lines,
     ["피클 G2 · 🎙자동", '🎙 대기 중 — "기록 …" 또는 개체번호로 시작'],
-    "the filtered flash ends on the idle board",
+    "the idle board stays as it was",
   )
 
   // 17c) 내비게이션 안내 음성은 3자리 숫자가 있어도 통째로 거른다.
@@ -1954,24 +1979,25 @@ async function main() {
     await hear(f4, nav)
     s4 = await stateOf(f4)
     assert.equal(s4.notes.length, 0, `navigation announcement is filtered: ${nav}`)
-    assert.match(board(f4).lines[0] as string, /^🎙 필터됨: /, "filtered navigation shows 🎙 필터됨 in the header")
+    assert.equal(board(f4).lines[0], "피클 G2 · 🎙자동", "v1.5.1: filtered navigation is NOT shown on the glasses")
     await expireVoiceFlashForTest()
     await f4.settled(20)
   }
 
-  // 17d) v1.4.2 — 기록·감정·수정만 통과: "8787 난산" · "3745 1624" 같은 말은 필터됨,
+  // 17d) v1.4.2 — 기록·감정·수정만 통과: "8787 난산" · "3745 1624" 같은 말은 필터됨(안경에는 안 뜸),
   //      "8787 감정 임신" · "3745 수정 1624" · 기록 명령어가 든 말은 저장.
   await hear(f4, "8787 난산")
   s4 = await stateOf(f4)
   assert.equal(s4.notes.length, 0, 'v1.4.2: "8787 난산" has no 기록/감정/수정 command → filtered')
-  assert.equal(board(f4).lines[0], "🎙 필터됨: 8787 난산", "filtered line flashes in the glasses header")
+  assert.equal(board(f4).lines[0], "피클 G2 · 🎙자동", "v1.5.1: filtered line is not shown on the glasses header")
+  assert.equal(s4.voiceFiltered?.text, "8787 난산", "phone still gets the filtered phrase")
   await expireVoiceFlashForTest()
   await f4.settled(20)
 
   await hear(f4, "3745 1624")
   s4 = await stateOf(f4)
   assert.equal(s4.notes.length, 0, "v1.4.2: two numbers alone are filtered")
-  assert.equal(board(f4).lines[0], "🎙 필터됨: 3745 1624")
+  assert.equal(board(f4).lines[0], "피클 G2 · 🎙자동", "v1.5.1: two bare numbers are not shown on the glasses")
   await expireVoiceFlashForTest()
   await f4.settled(20)
 
@@ -2018,25 +2044,38 @@ async function main() {
   assert.equal(f4lines[f4lines.length - 1], "📝 0231 낭종")
   assert.match(f4lines[0] as string, /여성일 · ✓ 1\/4 · 📝 5/)
 
-  // 17f) 체크리스트가 떠 있을 때 듣는 중(interim)은 머리글만 바꾸고, 만료되면 돌아온다.
+  // 17f) v1.5.1 — 안경 머리글에는 받아쓰기로 저장될 말만 미리 보여 준다.
+  //      명령어 없는 "0231" 은 안경에 표시하지 않고, 감정 명령 interim 만 🎙 로 뜬다.
+  const beforeInterimHeader = board(f4).lines[0] as string
   await hear(f4, "0231", false)
   f4lines = board(f4).lines
-  assert.equal(f4lines[0], "🎙 0231", "interim replaces only the header while the board stays")
+  assert.equal(f4lines[0], beforeInterimHeader, "v1.5.1: bare-number interim is NOT shown on the glasses")
   assert.equal(f4lines[1]?.startsWith("□ 가나다"), true, "body rows stay on screen during interim")
+  s4 = await stateOf(f4)
+  assert.match(s4.lastVoice || "", /🎙 듣는 중: 0231/, "phone still shows the interim on 마지막 인식")
+  await hear(f4, "3745 감정 임신", false)
+  f4lines = board(f4).lines
+  assert.equal(f4lines[0], "🎙 3745 감정 임신", "v1.5.1: interim that will be dictated IS previewed in the header")
+  assert.equal(f4lines[1]?.startsWith("□ 가나다"), true, "body rows stay on screen during the dictation preview")
+  // 받아쓰기 미리보기가 떠 있을 때 잡담 interim 이 들어오면 미리보기만 지운다.
+  await hear(f4, "밥 먹었어", false)
+  assert.equal(board(f4).lines[0], beforeInterimHeader, "v1.5.1: a chatter interim clears the dictation preview")
   await expireVoiceFlashForTest()
   await f4.settled(20)
-  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 5/, "normal header returns after the interim flash expires")
+  assert.equal(board(f4).lines[0], beforeInterimHeader, "normal header returns after the interim flash expires")
 
-  // 17g) 필터된 말은 안경 머리글에 3초 뜨고 본문은 그대로.
+  // 17g) v1.5.1 — 필터된 잡담은 안경 머리글에 3초 뜨지 않고 본문도 그대로.
   await hear(f4, "오늘 날씨 좋네")
   s4 = await stateOf(f4)
   assert.equal(s4.notes.length, 5, "daily talk is not stored")
   f4lines = board(f4).lines
-  assert.equal(f4lines[0], "🎙 필터됨: 오늘 날씨 좋네", "filtered speech flashes in the glasses header")
+  assert.equal(f4lines[0], beforeInterimHeader, "v1.5.1: filtered speech is NOT shown on the glasses header")
   assert.equal(f4lines.length, 7, "body rows unchanged (header + 6-row window)")
+  assert.equal(s4.voiceFiltered?.text, "오늘 날씨 좋네", "phone still gets the filtered phrase")
+  assert.match(s4.lastVoice || "", /필터됨/, "phone hint says the filter dropped it")
   await expireVoiceFlashForTest()
   await f4.settled(20)
-  assert.match(board(f4).lines[0] as string, /^여성일 · ✓ 1\/4 · 📝 5/)
+  assert.equal(board(f4).lines[0], beforeInterimHeader)
 
   // 17h) 🎙 전부 받아쓰기(all)로 바꾸면 같은 말도 저장된다.
   s4 = (await f4.request("setSettings", {settings: {...s4.settings, dictateFilter: "all"}})) as AppState
@@ -2227,12 +2266,108 @@ async function main() {
 
   stopTimersForTest()
 
+  // 19) v1.5.1 — 안경에는 잡담을 표시하지 않고, 받아쓰기로 저장될 말만 보여 준다.
+  //     (듣는 중 interim 도 필터를 통과하는 말만 🎙 로 미리 보이고, 걸러지는 말은 안경 렌더 자체를 하지 않는다.)
+  const f7 = fakeSession<Channels>()
+  f7.connect(true, "Even Realities G2")
+  await startMiniapp(f7.session)
+  await f7.settled(20)
+  setCapabilities(f7, G2_CAPS)
+  await f7.settled(20)
+  await f7.request("clearAll", {})
+  await f7.request("clearNotes", {})
+  await f7.request("setText", {text: "0612 수정\n0231 낭종", title: "여성일"})
+  let s7 = (await f7.request("getState", {})) as AppState
+  s7 = (await f7.request("setSettings", {
+    settings: {...s7.settings, autoScroll: false, dictateFilter: "smart", dictateEnabled: true, voiceControl: true, screenRows: "auto"},
+  })) as AppState
+  let h7 = board(f7).lines[0] as string
+  assert.equal(h7, "여성일 · ✓ 0/2 · 📝 0 · 🎙자동", "v1.5.1: checklist header before any speech")
+
+  // 19a) 잡담 interim → 안경은 그대로 (render 호출 없음), 폰에만 듣는 중 표시.
+  let renders7 = renderCalls(f7).length
+  await hear(f7, "안녕 오늘 날씨 좋지", false)
+  assert.equal(renderCalls(f7).length, renders7, "v1.5.1: chatter interim does not even re-render the glasses")
+  assert.equal(board(f7).lines[0], h7, "v1.5.1: chatter interim never reaches the glasses header")
+  s7 = await stateOf(f7)
+  assert.match(s7.lastVoice || "", /🎙 듣는 중: 안녕 오늘 날씨 좋지/, "phone still shows the interim text")
+  assert.equal(s7.voice?.lastFinal, false, "interim flagged as not final")
+
+  // 19b) 받아쓰기로 저장될 말의 interim → 🎙 로 미리 보기 (기록 명령어는 지운 본문).
+  await hear(f7, "기록 8787 난산", false)
+  assert.equal(board(f7).lines[0], "🎙 8787 난산", "v1.5.1: dictation interim previews the stripped body")
+  assert.equal(board(f7).lines.length, 3, "preview replaces only the header; checklist rows stay")
+  // 최종 발화가 저장되면 미리보기 대신 📝 줄이 맨 아래에 보인다.
+  await hear(f7, "기록 8787 난산")
+  s7 = await stateOf(f7)
+  assert.equal(s7.notes.length, 1, "the same utterance as final is stored")
+  assert.equal(s7.notes[0]?.text, "8787 난산")
+  h7 = board(f7).lines[0] as string
+  assert.match(h7, /^여성일 · ✓ 0\/2 · 📝 1/, "normal header returns after the line is saved")
+  assert.equal(board(f7).lines[board(f7).lines.length - 1], "📝 8787 난산", "saved dictation line is shown as 📝")
+
+  // 19c) 걸러지는 최종 발화(잡담·업무 키워드만·숫자만) → 안경 렌더 없음, 폰에만 필터됨.
+  for (const chatter of ["밥 먹었어", "8787 난산", "3745 1624", "오늘 날씨 좋네"]) {
+    renders7 = renderCalls(f7).length
+    await hear(f7, chatter)
+    assert.equal(renderCalls(f7).length, renders7, `v1.5.1: filtered final does not re-render the glasses: ${chatter}`)
+    assert.equal(board(f7).lines[0], h7, `v1.5.1: filtered final is not shown on the glasses: ${chatter}`)
+    s7 = await stateOf(f7)
+    assert.equal(s7.notes.length, 1, `v1.5.1: "${chatter}" is not stored`)
+    assert.equal(s7.voiceFiltered?.text, shortLabelForTest(chatter), `phone gets the filtered phrase: ${chatter}`)
+    assert.match(s7.lastVoice || "", /필터됨/, "phone hint says the filter dropped it")
+  }
+  assert.equal(JSON.stringify(board(f7).lines).includes("필터됨"), false, "v1.5.1: no 필터됨 text ever on the glasses")
+
+  // 19d) 제어 명령·조회 interim 은 받아쓰기가 아니라 안경에 미리 띄우지 않는다.
+  renders7 = renderCalls(f7).length
+  await hear(f7, "화면 켜", false)
+  await hear(f7, "조회 3745", false)
+  assert.equal(renderCalls(f7).length, renders7, "v1.5.1: control/lookup interim does not flash on the glasses")
+  assert.equal(board(f7).lines[0], h7)
+
+  // 19e) trigger 필터에서는 호출어로 시작한 interim 만 미리 보인다.
+  s7 = (await f7.request("setSettings", {settings: {...s7.settings, dictateFilter: "trigger"}})) as AppState
+  h7 = board(f7).lines[0] as string
+  renders7 = renderCalls(f7).length
+  await hear(f7, "3745 1624", false)
+  assert.equal(renderCalls(f7).length, renders7, "v1.5.1 trigger: interim without a wake word is not shown")
+  await hear(f7, "기록 3745 1624", false)
+  assert.equal(board(f7).lines[0], "🎙 3745 1624", "v1.5.1 trigger: wake-word interim previews the body")
+  await expireVoiceFlashForTest()
+  await f7.settled(20)
+  assert.equal(board(f7).lines[0], h7)
+
+  // 19f) 받아쓰기 꺼짐 → 어떤 interim 도 안경에 띄우지 않는다.
+  await hear(f7, "받아쓰기 꺼")
+  s7 = await stateOf(f7)
+  assert.equal(s7.settings.dictateEnabled, false)
+  h7 = board(f7).lines[0] as string
+  renders7 = renderCalls(f7).length
+  await hear(f7, "3745 감정 임신", false)
+  assert.equal(renderCalls(f7).length, renders7, "v1.5.1: dictation off → no interim preview on the glasses")
+  assert.equal(board(f7).lines[0], h7)
+  await hear(f7, "받아쓰기 켜")
+  s7 = await stateOf(f7)
+  assert.equal(s7.settings.dictateEnabled, true, "dictation back on")
+
+  // 19g) 🎙 전부 받아쓰기(all)에서는 모든 말이 받아쓰기 대상이므로 interim 도 보인다.
+  s7 = (await f7.request("setSettings", {settings: {...s7.settings, dictateFilter: "all"}})) as AppState
+  h7 = board(f7).lines[0] as string
+  await hear(f7, "오늘 점심은 국밥", false)
+  assert.equal(board(f7).lines[0], "🎙 오늘 점심은 국밥", "v1.5.1 all: everything is dictated, so interim is previewed")
+  await expireVoiceFlashForTest()
+  await f7.settled(20)
+  assert.equal(board(f7).lines[0], h7)
+
+  stopTimersForTest()
+
   console.log(
     "smoke test OK —",
     renderCalls(fake).length + renderCalls(f2).length,
     "renders,",
     fake.storage.size,
-    "storage keys, unified board = 1 text element (v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 voice header flash 🎙/필터됨 + 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
+    "storage keys, unified board = 1 text element (v1.5.1 glasses never show chatter — only dictation previews/results; v1.5.0 smart 기록·감정·수정·처치·비육·분만·일정·농장 [이름] 활성 농장 🏠; v1.4.2 smart 기록·감정·수정만; v1.4.1 lookup misheard 좋해/조해/조희·이녁/이려; v1.4.0 📝 rows + record commands + 내비 차단; v1.3.0 7-row screen + host capacity; v1.2.0 auto-scroll + doc overlay; v1.1.0 cow history; v1.0.5 filters; v1.0.6 voice share/clear)",
   )
 }
 

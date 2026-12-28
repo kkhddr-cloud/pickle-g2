@@ -133,6 +133,10 @@ export interface HistoryView {
  *    인사·잡담·내비 안내·단독 숫자)은 거른다.
  *  - "trigger": only after the wake word 기록 / 메모 / 피클 (chit-chat blocked)
  *  - "all": every final utterance (v1.0.4 behaviour)
+ *
+ * v1.5.1 — 안경 화면에는 이 필터를 통과해 받아쓰기로 저장될 말만 보인다.
+ *  걸러지는 말(잡담·인사·업무 키워드만 있는 말·숫자만)은 듣는 중(interim)에도
+ *  저장된 뒤에도 안경에 표시하지 않고 폰 받아쓰기 카드에만 알린다.
  */
 export type DictateFilter = "trigger" | "smart" | "all"
 
@@ -191,7 +195,7 @@ export interface AppState {
   scroll?: ScrollState | null
   /** v1.3.0 — voice mic subscription status + last received text/time (computed, not persisted). */
   voice?: VoiceDiagnostics | null
-  /** v1.4.0 — last utterance dropped by the dictation filter (transient; phone hint). */
+  /** v1.4.0 — last utterance dropped by the dictation filter (transient; phone hint only — v1.5.1: never shown on the glasses). */
   voiceFiltered?: {text: string; at: number} | null
 }
 
